@@ -9,7 +9,7 @@ name = "PDF"
 path = "src/main.rs"
 
 [dependencies]
-libloading = "0.8"
+libloading = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
@@ -51,10 +51,9 @@ features = [
 ]
 
 [build-dependencies]
-embed-resource = "2.5"
-resvg = "0.44"
-tiny-skia = "0.11"
-ico = "0.4"
+embed-resource = "3.0"
+resvg = "0.51"
+ico = "0.6"
 
 [profile.release]
 opt-level = "z"

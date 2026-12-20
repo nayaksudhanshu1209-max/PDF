@@ -521,21 +521,6 @@ impl OpenDocument {
         }
     }
 
-    /// Computes the display zoom percentage (`100` = 100%).
-    pub fn display_zoom_percent(&self, viewport_w: f32, viewport_h: f32) -> u32 {
-        let scale = self.effective_scale(viewport_w, viewport_h, self.current_page_index(viewport_w, viewport_h));
-        ((scale / (96.0 / 72.0)) * 100.0).round().max(10.0) as u32
-    }
-
-    /// Computes row count (1 page per row in SinglePage, 2 pages per row in TwoPage).
-    pub fn row_count(&self) -> usize {
-        let n = self.page_count();
-        match self.view_mode {
-            ViewMode::SinglePage => n,
-            ViewMode::TwoPage => (n + 1) / 2,
-        }
-    }
-
     /// Computes total document height and visible page placements in DIPs.
     /// Fast linear scan over cached dimensions (10,000 pages takes < 0.08 ms in release mode).
     pub fn compute_visible_layout(
@@ -838,7 +823,6 @@ pub struct AppState {
 
     // Tracks last page index to pulse the collapsed sidebar pill on page change
     pub last_observed_page: usize,
-    pub last_pos_save: Instant,
     pub last_frame_time: Instant,
 }
 
@@ -899,7 +883,6 @@ impl AppState {
 
             toast: None,
             last_observed_page: 0,
-            last_pos_save: Instant::now(),
             last_frame_time: Instant::now(),
         }
     }

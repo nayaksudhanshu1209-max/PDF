@@ -8,10 +8,10 @@ fn svg_to_ico(svg_path: &str, ico_path: &str) {
     let mut icon_dir = ico::IconDir::new(ico::ResourceType::Icon);
 
     for &size in &[16u32, 24, 32, 48, 64, 128, 256] {
-        let mut pixmap = tiny_skia::Pixmap::new(size, size).expect("pixmap alloc");
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size).expect("pixmap alloc");
         let sx = size as f32 / tree.size().width();
         let sy = size as f32 / tree.size().height();
-        let transform = tiny_skia::Transform::from_scale(sx, sy);
+        let transform = resvg::tiny_skia::Transform::from_scale(sx, sy);
         resvg::render(&tree, transform, &mut pixmap.as_mut());
 
         // tiny-skia outputs premultiplied RGBA; un-premultiply for crisp ICO alpha
@@ -45,5 +45,7 @@ fn main() {
         svg_to_ico("assets/pdf_file_icon.svg", "assets/pdf_file_icon.ico");
     }
 
-    embed_resource::compile("assets/app.rc", embed_resource::NONE);
+    embed_resource::compile("assets/app.rc", embed_resource::NONE)
+        .manifest_optional()
+        .unwrap();
 }

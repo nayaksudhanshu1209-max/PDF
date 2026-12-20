@@ -104,7 +104,6 @@ pub enum UiAction {
 pub struct HitRegion {
     pub rect: D2D_RECT_F,
     pub action: UiAction,
-    pub tooltip: Option<&'static str>,
 }
 
 /// Snapshot of layout geometry computed on the most recent frame for instant mouse hit-testing.
@@ -192,7 +191,6 @@ pub fn mk_rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
 
 pub struct UiRenderer {
     d2d_factory: ID2D1Factory,
-    dwrite_factory: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
     brush: Option<ID2D1SolidColorBrush>,
     round_stroke: ID2D1StrokeStyle,
@@ -322,7 +320,6 @@ impl UiRenderer {
 
             Ok(Self {
                 d2d_factory,
-                dwrite_factory,
                 rt: None,
                 brush: None,
                 round_stroke,
@@ -934,7 +931,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: btn,
             action: UiAction::OpenFile,
-            tooltip: None,
         });
 
         self.draw_str(
@@ -1040,7 +1036,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: min_r,
             action: UiAction::WinMinimize,
-            tooltip: None,
         });
 
         // Maximize / Restore
@@ -1071,7 +1066,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: max_r,
             action: UiAction::WinMaximize,
-            tooltip: None,
         });
 
         // Close
@@ -1107,7 +1101,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: close_r,
             action: UiAction::WinClose,
-            tooltip: None,
         });
     }
 
@@ -1184,7 +1177,6 @@ impl UiRenderer {
             self.layout.hit_regions.push(HitRegion {
                 rect: pill_rect,
                 action: UiAction::ToggleSidebar,
-                tooltip: Some("Expand Sidebar"),
             });
             return;
         }
@@ -1282,7 +1274,6 @@ impl UiRenderer {
             renderer.layout.hit_regions.push(HitRegion {
                 rect: r,
                 action,
-                tooltip: Some(tip),
             });
             *y_pos += btn_h + gap;
         };
@@ -1485,7 +1476,6 @@ impl UiRenderer {
             self.layout.hit_regions.push(HitRegion {
                 rect: jp_rect,
                 action: UiAction::OpenPageJump,
-                tooltip: Some("Jump to Page (Ctrl+G)"),
             });
             y += 35.0;
 
@@ -1632,7 +1622,6 @@ impl UiRenderer {
                 self.layout.hit_regions.push(HitRegion {
                     rect: dot_rect,
                     action: act,
-                    tooltip: None,
                 });
             }
         }
@@ -1825,7 +1814,6 @@ impl UiRenderer {
             self.layout.hit_regions.push(HitRegion {
                 rect: card,
                 action: UiAction::JumpToPage(pi),
-                tooltip: None,
             });
         }
 
@@ -1973,7 +1961,6 @@ impl UiRenderer {
             self.layout.hit_regions.push(HitRegion {
                 rect: card,
                 action: UiAction::SwitchDoc(idx),
-                tooltip: None,
             });
 
             // Subtle close (×) pill on hover in top-right corner of card
@@ -2014,7 +2001,6 @@ impl UiRenderer {
                 self.layout.hit_regions.push(HitRegion {
                     rect: close_btn,
                     action: UiAction::CloseDoc(idx),
-                    tooltip: None,
                 });
             }
         }
@@ -2104,7 +2090,6 @@ impl UiRenderer {
             self.layout.hit_regions.push(HitRegion {
                 rect: r,
                 action: act,
-                tooltip: None,
             });
         }
     }
@@ -2126,7 +2111,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: full,
             action: UiAction::CloseModal,
-            tooltip: None,
         });
 
         match state.modal {
@@ -2189,7 +2173,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: close_r,
             action: UiAction::CloseModal,
-            tooltip: None,
         });
 
         let mut y = my + 58.0;
@@ -2344,7 +2327,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: reg_btn,
             action: UiAction::RegisterDefaultApp,
-            tooltip: None,
         });
 
         let unreg_btn = mk_rect(mx + mw - 134.0, y, mx + mw - 22.0, y + 36.0);
@@ -2489,7 +2471,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: save_btn,
             action: UiAction::ExtractRangeToPdf,
-            tooltip: None,
         });
 
         // Secondary action: Print to Windows printer
@@ -2586,7 +2567,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect: go_btn,
             action: UiAction::ConfirmPageJump,
-            tooltip: None,
         });
     }
 
@@ -2642,7 +2622,6 @@ impl UiRenderer {
         self.layout.hit_regions.push(HitRegion {
             rect,
             action,
-            tooltip: None,
         });
     }
 

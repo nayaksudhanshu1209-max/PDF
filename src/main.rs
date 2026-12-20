@@ -2248,7 +2248,7 @@ fn main() {
         };
 
         let state = AppState::new(api);
-        let mut app = Box::new(WindowApp::new(hwnd, state, ui));
+        let app = Box::new(WindowApp::new(hwnd, state, ui));
         app.apply_dwm_styling();
 
         let app_ptr = Box::into_raw(app);

@@ -143,8 +143,6 @@ pub struct NormRect {
 #[derive(Debug, Clone)]
 pub struct SearchMatch {
     pub page_index: usize,
-    pub char_index: i32,
-    pub char_count: i32,
     pub rects: Vec<NormRect>,
 }
 
@@ -675,8 +673,6 @@ impl PdfDocument {
                         let rects = self.read_norm_rects(text_page, idx, cnt, pw, ph);
                         matches.push(SearchMatch {
                             page_index,
-                            char_index: idx,
-                            char_count: cnt,
                             rects,
                         });
                     }

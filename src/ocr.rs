@@ -31,10 +31,6 @@ impl OcrWordBox {
         self.y + self.h
     }
 
-    pub fn center_x(&self) -> f32 {
-        self.x + self.w * 0.5
-    }
-
     pub fn center_y(&self) -> f32 {
         self.y + self.h * 0.5
     }
@@ -67,63 +63,6 @@ impl OcrPageResult {
         format_words_preserving_layout(&selected)
     }
 
-    /// Extracts layout-formatted text between two normalized drag points (reading order).
-    pub fn extract_text_between_points(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> String {
-        if self.words.is_empty() {
-            return String::new();
-        }
-        // If drag is mostly vertical/boxy, fall back to bounding rect selection;
-        // otherwise select in natural reading order between start and end word indices.
-        let mut ordered: Vec<(usize, &OcrWordBox)> = self.words.iter().enumerate().collect();
-        ordered.sort_by(|a, b| {
-            let dy = (a.1.center_y() - b.1.center_y()).abs();
-            let line_tol = a.1.h.max(b.1.h) * 0.55;
-            if dy <= line_tol {
-                a.1.x.total_cmp(&b.1.x)
-            } else {
-                a.1.center_y().total_cmp(&b.1.center_y())
-            }
-        });
-
-        let nearest = |px: f32, py: f32| -> usize {
-            ordered
-                .iter()
-                .enumerate()
-                .min_by(|(_, (_, wa)), (_, (_, wb))| {
-                    let da = dist_to_box(px, py, wa);
-                    let db = dist_to_box(px, py, wb);
-                    da.total_cmp(&db)
-                })
-                .map(|(idx, _)| idx)
-                .unwrap_or(0)
-        };
-
-        let i0 = nearest(x0, y0);
-        let i1 = nearest(x1, y1);
-        let (lo, hi) = if i0 <= i1 { (i0, i1) } else { (i1, i0) };
-
-        let slice: Vec<&OcrWordBox> = ordered[lo..=hi].iter().map(|(_, w)| *w).collect();
-        format_words_preserving_layout(&slice)
-    }
-}
-
-fn dist_to_box(px: f32, py: f32, w: &OcrWordBox) -> f32 {
-    let dx = if px < w.x {
-        w.x - px
-    } else if px > w.right() {
-        px - w.right()
-    } else {
-        0.0
-    };
-    let dy = if py < w.y {
-        w.y - py
-    } else if py > w.bottom() {
-        py - w.bottom()
-    } else {
-        0.0
-    };
-    // Weight vertical distance higher so lines stay crisp
-    dx * dx + (dy * 2.5) * (dy * 2.5)
 }
 
 /// Payload delivered back to the UI thread when an async OCR job completes.

@@ -118,14 +118,6 @@ impl Color {
         }
     }
 
-    pub fn to_rgba_u8(self) -> (u8, u8, u8, u8) {
-        (
-            (self.r.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.g.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.b.clamp(0.0, 1.0) * 255.0) as u8,
-            (self.a.clamp(0.0, 1.0) * 255.0) as u8,
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy)]
