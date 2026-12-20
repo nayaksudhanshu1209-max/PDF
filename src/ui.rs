@@ -4,7 +4,7 @@ use std::time::Instant;
 use windows::core::{w, Error};
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -1227,7 +1227,7 @@ impl UiRenderer {
         let bw = SIDEBAR_W - pad_x * 2.0;
 
         // Helper closure-style macro via inline helper function
-        let mut add_btn = |renderer: &mut Self,
+        let add_btn = |renderer: &mut Self,
                            y_pos: &mut f32,
                            icon: SidebarIcon,
                            active: bool,
