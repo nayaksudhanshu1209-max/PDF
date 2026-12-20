@@ -215,7 +215,7 @@ fn recognize_bgra_on_worker(
             let Ok(word) = line_words.GetAt(wi) else {
                 continue;
             };
-            let text = word.Text().map(|s| s.to_string()).unwrap_or_default();
+            let text = word.Text().map(|s| String::from_utf16_lossy(&s)).unwrap_or_default();
             if text.is_empty() {
                 continue;
             }

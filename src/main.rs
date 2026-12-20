@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    BOOL, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -194,12 +194,12 @@ impl WindowApp {
             };
             let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
 
-            let dark_val: BOOL = BOOL::from(palette.is_dark);
+            let dark_val: i32 = if palette.is_dark { 1 } else { 0 };
             let _ = DwmSetWindowAttribute(
                 self.hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 &dark_val as *const _ as *const c_void,
-                std::mem::size_of::<BOOL>() as u32,
+                std::mem::size_of::<i32>() as u32,
             );
 
             // Windows 11 native rounded corners & themed 1px border (safely ignored on Windows 10)

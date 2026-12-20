@@ -2,9 +2,10 @@ use std::ffi::c_void;
 use std::time::Instant;
 
 use windows::core::{w, Error};
+use windows_numerics::Vector2;
 use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
@@ -960,8 +961,8 @@ impl UiRenderer {
         // Subtle 1px bottom hairline
         brush.SetColor(&palette.border.with_alpha(0.75).to_d2d());
         rt.DrawLine(
-            D2D_POINT_2F { x: 0.0, y: TITLEBAR_H - 0.5 },
-            D2D_POINT_2F { x: win_w, y: TITLEBAR_H - 0.5 },
+            Vector2::new(0.0, TITLEBAR_H - 0.5 ),
+            Vector2::new(win_w, TITLEBAR_H - 0.5 ),
             brush,
             1.0,
             None,
@@ -1027,8 +1028,8 @@ impl UiRenderer {
         let mcx = (min_r.left + min_r.right) * 0.5;
         let mcy = TITLEBAR_H * 0.5;
         rt.DrawLine(
-            D2D_POINT_2F { x: mcx - 5.0, y: mcy + 0.5 },
-            D2D_POINT_2F { x: mcx + 5.0, y: mcy + 0.5 },
+            Vector2::new(mcx - 5.0, mcy + 0.5 ),
+            Vector2::new(mcx + 5.0, mcy + 0.5 ),
             brush,
             1.2,
             None,
@@ -1085,15 +1086,15 @@ impl UiRenderer {
         let ccx = (close_r.left + close_r.right) * 0.5;
         let ccy = TITLEBAR_H * 0.5;
         rt.DrawLine(
-            D2D_POINT_2F { x: ccx - 4.5, y: ccy - 4.5 },
-            D2D_POINT_2F { x: ccx + 4.5, y: ccy + 4.5 },
+            Vector2::new(ccx - 4.5, ccy - 4.5 ),
+            Vector2::new(ccx + 4.5, ccy + 4.5 ),
             brush,
             1.3,
             None,
         );
         rt.DrawLine(
-            D2D_POINT_2F { x: ccx + 4.5, y: ccy - 4.5 },
-            D2D_POINT_2F { x: ccx - 4.5, y: ccy + 4.5 },
+            Vector2::new(ccx + 4.5, ccy - 4.5 ),
+            Vector2::new(ccx - 4.5, ccy + 4.5 ),
             brush,
             1.3,
             None,
@@ -1163,8 +1164,8 @@ impl UiRenderer {
             brush.SetColor(&palette.text_primary.with_alpha(alpha_vis).to_d2d());
             for dy in [-5.0f32, 0.0, 5.0] {
                 rt.DrawLine(
-                    D2D_POINT_2F { x: cx - 7.0, y: cy + dy },
-                    D2D_POINT_2F { x: cx + 7.0, y: cy + dy },
+                    Vector2::new(cx - 7.0, cy + dy ),
+                    Vector2::new(cx + 7.0, cy + dy ),
                     brush,
                     1.6,
                     Some(&self.round_stroke),
@@ -1258,10 +1259,7 @@ impl UiRenderer {
                 brush.SetColor(&palette.accent.to_d2d());
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F {
-                            x: r.right - 6.0,
-                            y: r.top + 6.0,
-                        },
+                        point: Vector2::new(r.right - 6.0, r.top + 6.0),
                         radiusX: 3.0,
                         radiusY: 3.0,
                     },
@@ -1281,14 +1279,8 @@ impl UiRenderer {
         let draw_sep = |y_pos: &mut f32| {
             brush.SetColor(&palette.border.with_alpha(0.65).to_d2d());
             rt.DrawLine(
-                D2D_POINT_2F {
-                    x: base_x + 10.0,
-                    y: *y_pos + 2.0,
-                },
-                D2D_POINT_2F {
-                    x: base_x + SIDEBAR_W - 10.0,
-                    y: *y_pos + 2.0,
-                },
+                Vector2::new(base_x + 10.0, *y_pos + 2.0),
+                Vector2::new(base_x + SIDEBAR_W - 10.0, *y_pos + 2.0),
                 brush,
                 1.0,
                 None,
@@ -1596,7 +1588,7 @@ impl UiRenderer {
                     brush.SetColor(&palette.text_primary.to_d2d());
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: D2D_POINT_2F { x: cx, y: cy },
+                            point: Vector2::new(cx, cy ),
                             radiusX: 10.5,
                             radiusY: 10.5,
                         },
@@ -1608,7 +1600,7 @@ impl UiRenderer {
                 brush.SetColor(&Color::from_hex(hex).to_d2d());
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: D2D_POINT_2F { x: cx, y: cy },
+                        point: Vector2::new(cx, cy ),
                         radiusX: 7.5,
                         radiusY: 7.5,
                     },
@@ -1686,8 +1678,8 @@ impl UiRenderer {
         );
         brush.SetColor(&palette.border.with_alpha(0.6).to_d2d());
         rt.DrawLine(
-            D2D_POINT_2F { x: drawer_x + 10.0, y: drawer_y + header_h },
-            D2D_POINT_2F { x: drawer_x + drawer_w - 10.0, y: drawer_y + header_h },
+            Vector2::new(drawer_x + 10.0, drawer_y + header_h ),
+            Vector2::new(drawer_x + drawer_w - 10.0, drawer_y + header_h ),
             brush,
             1.0,
             None,
@@ -1985,15 +1977,15 @@ impl UiRenderer {
                 let by = (close_btn.top + close_btn.bottom) * 0.5;
                 brush.SetColor(&Color::from_hex(0xFFFFFF).to_d2d());
                 rt.DrawLine(
-                    D2D_POINT_2F { x: bx - 3.5, y: by - 3.5 },
-                    D2D_POINT_2F { x: bx + 3.5, y: by + 3.5 },
+                    Vector2::new(bx - 3.5, by - 3.5 ),
+                    Vector2::new(bx + 3.5, by + 3.5 ),
                     brush,
                     1.3,
                     None,
                 );
                 rt.DrawLine(
-                    D2D_POINT_2F { x: bx + 3.5, y: by - 3.5 },
-                    D2D_POINT_2F { x: bx - 3.5, y: by + 3.5 },
+                    Vector2::new(bx + 3.5, by - 3.5 ),
+                    Vector2::new(bx - 3.5, by + 3.5 ),
                     brush,
                     1.3,
                     None,
@@ -2716,7 +2708,7 @@ impl UiRenderer {
         let cy = (rect.top + rect.bottom) * 0.5;
         brush.SetColor(&color.to_d2d());
         let st = Some(&self.round_stroke);
-        let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+        let pt = |x: f32, y: f32| Vector2::new(x, y);
 
         match icon {
             SidebarIcon::CollapseLeft => {
@@ -2975,15 +2967,12 @@ fn unrot_pt_to_screen(
     sy: f32,
     w: f32,
     h: f32,
-) -> D2D_POINT_2F {
+) -> Vector2 {
     let (rx, ry) = match rotation % 4 {
         0 => (ux, uy),
         1 => (1.0 - uy, ux),
         2 => (1.0 - ux, 1.0 - uy),
         _ => (uy, 1.0 - ux),
     };
-    D2D_POINT_2F {
-        x: sx + rx * w,
-        y: sy + ry * h,
-    }
+    Vector2::new(sx + rx * w, sy + ry * h)
 }
