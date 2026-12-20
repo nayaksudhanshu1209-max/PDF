@@ -66,7 +66,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME, WS_VISIBLE,
 };
 
-use crate::pdfium::{unrotate_norm_point, PdfDocument, PdfiumApi};
+use crate::pdfium::{unrotate_norm_point, NormRect, PdfDocument, PdfiumApi};
 use crate::state::{
     ActiveDragSelect, ActiveInkStroke, ActiveModal, AppState, FitMode, IncrementalSearch,
     SidebarSide, TextSelection, ToolMode, ViewMode,
@@ -1154,7 +1154,7 @@ impl WindowApp {
         let mut erased_doc_id = None;
         if let Some(doc) = self.state.current_doc_mut() {
             let (ux, uy) = unrotate_norm_point(sx, sy, doc.rotation);
-            if doc.doc.erase_annotation_at(pi, ux, uy, 10.0) {
+            if doc.doc.erase_annotation_at(pi, ux, uy, 12.0) {
                 doc.dirty = true;
                 doc.annot_revision += 1;
                 doc.switcher_thumb = None;
@@ -1281,29 +1281,38 @@ impl WindowApp {
                     let idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
                     (
                         HIGHLIGHT_COLORS[idx].1,
-                        95u8,
+                        100u8,
                         self.state.settings().freehand_highlight_width_pts,
                     )
                 } else {
                     let idx = self.state.settings().pen_color_idx % PEN_COLORS.len();
-                    (PEN_COLORS[idx].1, 235u8, self.state.settings().pen_width_pts)
+                    (PEN_COLORS[idx].1, 240u8, self.state.settings().pen_width_pts)
                 };
                 let mut changed = None;
+                let mut err_msg = None;
                 if let Some(doc) = self.state.current_doc_mut() {
-                    if doc
-                        .doc
-                        .add_ink_annotation(stroke.page_index, &stroke.points, hex, alpha, width_pts)
-                        .is_ok()
-                    {
-                        doc.dirty = true;
-                        doc.annot_revision += 1;
-                        doc.switcher_thumb = None;
-                        changed = Some((doc.id, stroke.page_index));
+                    match doc.doc.add_ink_annotation(
+                        stroke.page_index,
+                        &stroke.points,
+                        hex,
+                        alpha,
+                        width_pts,
+                    ) {
+                        Ok(()) => {
+                            doc.dirty = true;
+                            doc.annot_revision += 1;
+                            doc.switcher_thumb = None;
+                            changed = Some((doc.id, stroke.page_index));
+                        }
+                        Err(e) => err_msg = Some(e),
                     }
                 }
                 if let Some((doc_id, pi)) = changed {
                     self.state.page_cache.invalidate_page(doc_id, pi);
                     self.state.thumb_cache.invalidate_page(doc_id, pi);
+                } else if let Some(e) = err_msg {
+                    self.state.set_toast(e);
+                    self.ensure_anim_timer();
                 }
             }
             self.request_redraw();
@@ -1311,29 +1320,66 @@ impl WindowApp {
         }
 
         // Finalize text selection or text highlight
-        if self.state.active_drag_select.take().is_some() {
+        if let Some(drag) = self.state.active_drag_select.take() {
             if self.state.tool == ToolMode::TextHighlight {
                 let hl_idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
                 let hex = HIGHLIGHT_COLORS[hl_idx].1;
                 let mut changed = None;
+                let mut err_msg = None;
                 if let Some(doc) = self.state.current_doc_mut() {
-                    if let Some(sel) = doc.selection.take() {
-                        if !sel.rects.is_empty()
-                            && doc
-                                .doc
-                                .add_highlight_annotation(sel.page_index, &sel.rects, hex, 115)
-                                .is_ok()
-                        {
-                            doc.dirty = true;
-                            doc.annot_revision += 1;
-                            doc.switcher_thumb = None;
-                            changed = Some((doc.id, sel.page_index));
+                    let mut target_rects: Vec<NormRect> = doc
+                        .selection
+                        .take()
+                        .map(|s| s.rects)
+                        .unwrap_or_default();
+
+                    // Fallback: if dragged over a scanned/image region with no embedded text,
+                    // create a clean rectangular highlight box across the dragged area.
+                    if target_rects.is_empty()
+                        && (drag.cur_nx - drag.start_nx).hypot(drag.cur_ny - drag.start_ny) > 0.008
+                    {
+                        let rot = doc.rotation;
+                        let (u0x, u0y) = unrotate_norm_point(drag.start_nx, drag.start_ny, rot);
+                        let (u1x, u1y) = unrotate_norm_point(drag.cur_nx, drag.cur_ny, rot);
+                        let mut y0 = u0y.min(u1y);
+                        let mut y1 = u0y.max(u1y);
+                        // Ensure single-line horizontal drags have comfortable highlight height
+                        if (y1 - y0) < 0.014 {
+                            let mid = (y0 + y1) * 0.5;
+                            y0 = (mid - 0.008).max(0.0);
+                            y1 = (mid + 0.008).min(1.0);
+                        }
+                        target_rects.push(NormRect {
+                            x0: u0x.min(u1x),
+                            y0,
+                            x1: u0x.max(u1x),
+                            y1,
+                        });
+                    }
+
+                    if !target_rects.is_empty() {
+                        match doc.doc.add_highlight_annotation(
+                            drag.page_index,
+                            &target_rects,
+                            hex,
+                            115,
+                        ) {
+                            Ok(()) => {
+                                doc.dirty = true;
+                                doc.annot_revision += 1;
+                                doc.switcher_thumb = None;
+                                changed = Some((doc.id, drag.page_index));
+                            }
+                            Err(e) => err_msg = Some(e),
                         }
                     }
                 }
                 if let Some((doc_id, pi)) = changed {
                     self.state.page_cache.invalidate_page(doc_id, pi);
                     self.state.thumb_cache.invalidate_page(doc_id, pi);
+                } else if let Some(e) = err_msg {
+                    self.state.set_toast(e);
+                    self.ensure_anim_timer();
                 }
             }
             self.request_redraw();

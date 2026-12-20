@@ -790,15 +790,38 @@ impl UiRenderer {
                 }
             }
 
-            // Overlay 2: Text selection rectangles
+            // Overlay 2: Text selection / live text-highlight preview rectangles
             if let Some(sel) = &doc.selection {
                 if sel.page_index == p.page_index {
-                    brush.SetColor(&palette.selection_fill.to_d2d());
+                    let fill_col = if state.tool == ToolMode::TextHighlight {
+                        let idx = state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                        Color::from_hex(HIGHLIGHT_COLORS[idx].1).with_alpha(0.42)
+                    } else {
+                        palette.selection_fill
+                    };
+                    brush.SetColor(&fill_col.to_d2d());
                     for nr in &sel.rects {
                         let sr = rotate_norm_rect(*nr, rotation);
                         let r = norm_to_screen(sr, sx, sy, p.w, p.h);
                         rt.FillRectangle(&r, brush);
                     }
+                }
+            } else if let Some(drag) = state.active_drag_select {
+                // Live rectangular preview when TextHighlight is dragged over a scanned/image region
+                if state.tool == ToolMode::TextHighlight && drag.page_index == p.page_index {
+                    let idx = state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                    let col = Color::from_hex(HIGHLIGHT_COLORS[idx].1).with_alpha(0.36);
+                    let rx0 = sx + drag.start_nx.min(drag.cur_nx) * p.w;
+                    let rx1 = sx + drag.start_nx.max(drag.cur_nx) * p.w;
+                    let mut ry0 = sy + drag.start_ny.min(drag.cur_ny) * p.h;
+                    let mut ry1 = sy + drag.start_ny.max(drag.cur_ny) * p.h;
+                    if (ry1 - ry0) < 12.0 {
+                        let mid = (ry0 + ry1) * 0.5;
+                        ry0 = mid - 7.0;
+                        ry1 = mid + 7.0;
+                    }
+                    brush.SetColor(&col.to_d2d());
+                    rt.FillRectangle(&mk_rect(rx0, ry0, rx1, ry1), brush);
                 }
             }
 

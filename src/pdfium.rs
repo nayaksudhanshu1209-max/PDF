@@ -13,6 +13,7 @@ pub type FpdfBitmap = *mut c_void;
 pub type FpdfTextPage = *mut c_void;
 pub type FpdfSchHandle = *mut c_void;
 pub type FpdfAnnotation = *mut c_void;
+pub type FpdfPageObject = *mut c_void;
 
 pub const FPDF_BITMAP_BGRA: c_int = 4;
 pub const FPDF_ANNOT: c_int = 0x01;
@@ -20,21 +21,18 @@ pub const FPDF_LCD_TEXT: c_int = 0x02;
 pub const FPDF_PRINTING: c_int = 0x800;
 
 pub const FPDF_ANNOT_HIGHLIGHT: c_int = 9;
+pub const FPDF_ANNOT_UNDERLINE: c_int = 10;
+pub const FPDF_ANNOT_SQUIGGLY: c_int = 11;
+pub const FPDF_ANNOT_STRIKEOUT: c_int = 12;
 pub const FPDF_ANNOT_INK: c_int = 15;
 pub const FPDF_ANNOT_COLORTYPE_COLOR: c_int = 0;
+pub const FPDF_ANNOT_FLAG_PRINT: c_int = 1 << 2;
+
+pub const FPDF_LINECAP_ROUND: c_int = 1;
+pub const FPDF_LINEJOIN_ROUND: c_int = 1;
+pub const FPDF_FILLMODE_NONE: c_int = 0;
 
 pub const FPDF_NO_INCREMENTAL: c_ulong = 2;
-
-#[repr(C)]
-#[derive(Debug, Clone, Copy)]
-pub struct FsMatrix {
-    pub a: c_float,
-    pub b: c_float,
-    pub c: c_float,
-    pub d: c_float,
-    pub e: c_float,
-    pub f: c_float,
-}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -164,8 +162,30 @@ pub struct PdfiumApi {
     bitmap_fill_rect: unsafe extern "C" fn(FpdfBitmap, c_int, c_int, c_int, c_int, c_ulong),
     bitmap_destroy: unsafe extern "C" fn(FpdfBitmap),
     render_page_bitmap: unsafe extern "C" fn(FpdfBitmap, FpdfPage, c_int, c_int, c_int, c_int, c_int, c_int),
-    render_page_bitmap_with_matrix:
-        unsafe extern "C" fn(FpdfBitmap, FpdfPage, *const FsMatrix, *const FsRectF, c_int),
+    device_to_page: unsafe extern "C" fn(
+        FpdfPage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        *mut c_double,
+        *mut c_double,
+    ) -> c_int,
+    page_to_device: unsafe extern "C" fn(
+        FpdfPage,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_int,
+        c_double,
+        c_double,
+        *mut c_int,
+        *mut c_int,
+    ) -> c_int,
 
     text_load_page: unsafe extern "C" fn(FpdfPage) -> FpdfTextPage,
     text_close_page: unsafe extern "C" fn(FpdfTextPage),
@@ -193,6 +213,17 @@ pub struct PdfiumApi {
     annot_append_attachment_points: unsafe extern "C" fn(FpdfAnnotation, *const FsQuadPointsF) -> c_int,
     annot_add_ink_stroke: unsafe extern "C" fn(FpdfAnnotation, *const FsPointF, usize) -> c_int,
     annot_set_border: unsafe extern "C" fn(FpdfAnnotation, c_float, c_float, c_float) -> c_int,
+    annot_set_flags: unsafe extern "C" fn(FpdfAnnotation, c_int) -> c_int,
+    annot_append_object: unsafe extern "C" fn(FpdfAnnotation, FpdfPageObject) -> c_int,
+
+    pageobj_create_new_path: unsafe extern "C" fn(c_float, c_float) -> FpdfPageObject,
+    pageobj_destroy: unsafe extern "C" fn(FpdfPageObject),
+    path_line_to: unsafe extern "C" fn(FpdfPageObject, c_float, c_float) -> c_int,
+    path_set_draw_mode: unsafe extern "C" fn(FpdfPageObject, c_int, c_int) -> c_int,
+    pageobj_set_stroke_color: unsafe extern "C" fn(FpdfPageObject, c_uint, c_uint, c_uint, c_uint) -> c_int,
+    pageobj_set_stroke_width: unsafe extern "C" fn(FpdfPageObject, c_float) -> c_int,
+    pageobj_set_line_cap: unsafe extern "C" fn(FpdfPageObject, c_int) -> c_int,
+    pageobj_set_line_join: unsafe extern "C" fn(FpdfPageObject, c_int) -> c_int,
 
     create_new_document: unsafe extern "C" fn() -> FpdfDocument,
     import_pages: unsafe extern "C" fn(FpdfDocument, FpdfDocument, *const c_char, c_int) -> c_int,
@@ -252,7 +283,8 @@ impl PdfiumApi {
                 bitmap_fill_rect: load_sym(&lib, b"FPDFBitmap_FillRect\0")?,
                 bitmap_destroy: load_sym(&lib, b"FPDFBitmap_Destroy\0")?,
                 render_page_bitmap: load_sym(&lib, b"FPDF_RenderPageBitmap\0")?,
-                render_page_bitmap_with_matrix: load_sym(&lib, b"FPDF_RenderPageBitmapWithMatrix\0")?,
+                device_to_page: load_sym(&lib, b"FPDF_DeviceToPage\0")?,
+                page_to_device: load_sym(&lib, b"FPDF_PageToDevice\0")?,
 
                 text_load_page: load_sym(&lib, b"FPDFText_LoadPage\0")?,
                 text_close_page: load_sym(&lib, b"FPDFText_ClosePage\0")?,
@@ -278,6 +310,17 @@ impl PdfiumApi {
                 annot_append_attachment_points: load_sym(&lib, b"FPDFAnnot_AppendAttachmentPoints\0")?,
                 annot_add_ink_stroke: load_sym(&lib, b"FPDFAnnot_AddInkStroke\0")?,
                 annot_set_border: load_sym(&lib, b"FPDFAnnot_SetBorder\0")?,
+                annot_set_flags: load_sym(&lib, b"FPDFAnnot_SetFlags\0")?,
+                annot_append_object: load_sym(&lib, b"FPDFAnnot_AppendObject\0")?,
+
+                pageobj_create_new_path: load_sym(&lib, b"FPDFPageObj_CreateNewPath\0")?,
+                pageobj_destroy: load_sym(&lib, b"FPDFPageObj_Destroy\0")?,
+                path_line_to: load_sym(&lib, b"FPDFPath_LineTo\0")?,
+                path_set_draw_mode: load_sym(&lib, b"FPDFPath_SetDrawMode\0")?,
+                pageobj_set_stroke_color: load_sym(&lib, b"FPDFPageObj_SetStrokeColor\0")?,
+                pageobj_set_stroke_width: load_sym(&lib, b"FPDFPageObj_SetStrokeWidth\0")?,
+                pageobj_set_line_cap: load_sym(&lib, b"FPDFPageObj_SetLineCap\0")?,
+                pageobj_set_line_join: load_sym(&lib, b"FPDFPageObj_SetLineJoin\0")?,
 
                 create_new_document: load_sym(&lib, b"FPDF_CreateNewDocument\0")?,
                 import_pages: load_sym(&lib, b"FPDF_ImportPages\0")?,
@@ -415,8 +458,9 @@ impl PdfDocument {
         Ok(buf)
     }
 
-    /// Renders only a clipped sub-rectangle (`tile_x`, `tile_y`, `tile_w`, `tile_h`) of a zoomed page
-    /// whose full virtual size is `(full_w, full_h)`. Keeps RAM tiny even at 400%+ zoom.
+    /// Renders only a clipped sub-rectangle (`tile_x`, `tile_y`, `tile_w`, `tile_h`) of a page
+    /// whose full virtual size is `(full_w, full_h)`. Uses `FPDF_RenderPageBitmap` with negative
+    /// device offsets so pages are ALWAYS upright across all 4 rotations while keeping RAM tiny.
     pub fn render_page_tile_bgra(
         &self,
         page_index: usize,
@@ -436,71 +480,6 @@ impl PdfDocument {
             return Err(format!("Failed to load page {}", page_index + 1));
         }
 
-        let pw = unsafe { (self.api.get_page_width)(page) as f32 }.max(1.0);
-        let ph = unsafe { (self.api.get_page_height)(page) as f32 }.max(1.0);
-
-        // Matrix maps PDF page space (origin bottom-left, +Y up) -> tile pixel space (origin top-left, +Y down)
-        let rot = rotation_quadrants % 4;
-        let matrix = match rot {
-            0 => {
-                let sx = full_w / pw;
-                let sy = full_h / ph;
-                FsMatrix {
-                    a: sx,
-                    b: 0.0,
-                    c: 0.0,
-                    d: -sy,
-                    e: -(tile_x as f32),
-                    f: full_h - (tile_y as f32),
-                }
-            }
-            1 => {
-                // 90° CW: full_w corresponds to ph, full_h corresponds to pw
-                let sx = full_w / ph;
-                let sy = full_h / pw;
-                FsMatrix {
-                    a: 0.0,
-                    b: sy,
-                    c: sx,
-                    d: 0.0,
-                    e: -(tile_x as f32),
-                    f: -(tile_y as f32),
-                }
-            }
-            2 => {
-                let sx = full_w / pw;
-                let sy = full_h / ph;
-                FsMatrix {
-                    a: -sx,
-                    b: 0.0,
-                    c: 0.0,
-                    d: sy,
-                    e: full_w - (tile_x as f32),
-                    f: -(tile_y as f32),
-                }
-            }
-            _ => {
-                // 270° CW
-                let sx = full_w / ph;
-                let sy = full_h / pw;
-                FsMatrix {
-                    a: 0.0,
-                    b: -sy,
-                    c: -sx,
-                    d: 0.0,
-                    e: full_w - (tile_x as f32),
-                    f: full_h - (tile_y as f32),
-                }
-            }
-        };
-
-        let clip = FsRectF {
-            left: 0.0,
-            top: 0.0,
-            right: tile_w as f32,
-            bottom: tile_h as f32,
-        };
-
         let stride = (tile_w as usize) * 4;
         let mut buf = vec![0xFFu8; stride * (tile_h as usize)];
 
@@ -517,11 +496,14 @@ impl PdfDocument {
                 return Err("FPDFBitmap_CreateEx failed for tile.".to_string());
             }
             (self.api.bitmap_fill_rect)(bmp, 0, 0, tile_w as c_int, tile_h as c_int, 0xFFFF_FFFF);
-            (self.api.render_page_bitmap_with_matrix)(
+            (self.api.render_page_bitmap)(
                 bmp,
                 page,
-                &matrix,
-                &clip,
+                -tile_x,
+                -tile_y,
+                full_w.round().max(1.0) as c_int,
+                full_h.round().max(1.0) as c_int,
+                (rotation_quadrants % 4) as c_int,
                 FPDF_ANNOT | FPDF_LCD_TEXT,
             );
             (self.api.bitmap_destroy)(bmp);
@@ -529,6 +511,54 @@ impl PdfDocument {
         }
 
         Ok(buf)
+    }
+
+    /// Maps an unrotated top-left normalized point `(nx, ny) ∈ [0, 1]^2` into exact PDF user-space
+    /// coordinates using `FPDF_DeviceToPage` (accounts for CropBox, MediaBox, and intrinsic /Rotate).
+    unsafe fn norm_to_pdf_point(&self, page: FpdfPage, nx: f32, ny: f32) -> (f64, f64) {
+        const GRID: c_int = 10_000;
+        let dx = (nx.clamp(0.0, 1.0) * (GRID as f32)).round() as c_int;
+        let dy = (ny.clamp(0.0, 1.0) * (GRID as f32)).round() as c_int;
+        let mut px = 0.0f64;
+        let mut py = 0.0f64;
+        if (self.api.device_to_page)(page, 0, 0, GRID, GRID, 0, dx, dy, &mut px, &mut py) != 0 {
+            (px, py)
+        } else {
+            let pw = (self.api.get_page_width)(page).max(1.0);
+            let ph = (self.api.get_page_height)(page).max(1.0);
+            ((nx.clamp(0.0, 1.0) as f64) * pw, ((1.0 - ny.clamp(0.0, 1.0)) as f64) * ph)
+        }
+    }
+
+    /// Maps a PDF user-space rectangle `(l, t, r, b)` into unrotated top-left normalized `[0, 1]^2`
+    /// coordinates using `FPDF_PageToDevice`.
+    unsafe fn pdf_rect_to_norm(&self, page: FpdfPage, l: f64, t: f64, r: f64, b: f64) -> NormRect {
+        const GRID: c_int = 10_000;
+        let (mut dx0, mut dy0, mut dx1, mut dy1) = (0, 0, 0, 0);
+        let ok0 = (self.api.page_to_device)(page, 0, 0, GRID, GRID, 0, l, t, &mut dx0, &mut dy0) != 0;
+        let ok1 = (self.api.page_to_device)(page, 0, 0, GRID, GRID, 0, r, b, &mut dx1, &mut dy1) != 0;
+        if ok0 && ok1 {
+            let inv = 1.0 / (GRID as f32);
+            let x0 = (dx0 as f32 * inv).clamp(0.0, 1.0);
+            let y0 = (dy0 as f32 * inv).clamp(0.0, 1.0);
+            let x1 = (dx1 as f32 * inv).clamp(0.0, 1.0);
+            let y1 = (dy1 as f32 * inv).clamp(0.0, 1.0);
+            NormRect {
+                x0: x0.min(x1),
+                y0: y0.min(y1),
+                x1: x0.max(x1),
+                y1: y0.max(y1),
+            }
+        } else {
+            let pw = (self.api.get_page_width)(page).max(1.0);
+            let ph = (self.api.get_page_height)(page).max(1.0);
+            NormRect {
+                x0: (l / pw) as f32,
+                y0: (1.0 - (t / ph)) as f32,
+                x1: (r / pw) as f32,
+                y1: (1.0 - (b / ph)) as f32,
+            }
+        }
     }
 
     /// Extracts selected embedded text and normalized highlight rectangles between two unrotated
@@ -549,27 +579,23 @@ impl PdfDocument {
             if page.is_null() {
                 return (String::new(), Vec::new());
             }
-            let pw = (self.api.get_page_width)(page).max(1.0);
-            let ph = (self.api.get_page_height)(page).max(1.0);
             let text_page = (self.api.text_load_page)(page);
             if text_page.is_null() {
                 (self.api.close_page)(page);
                 return (String::new(), Vec::new());
             }
 
-            let px0 = (nx0.clamp(0.0, 1.0) as f64) * pw;
-            let py0 = ((1.0 - ny0.clamp(0.0, 1.0)) as f64) * ph;
-            let px1 = (nx1.clamp(0.0, 1.0) as f64) * pw;
-            let py1 = ((1.0 - ny1.clamp(0.0, 1.0)) as f64) * ph;
+            let (px0, py0) = self.norm_to_pdf_point(page, nx0, ny0);
+            let (px1, py1) = self.norm_to_pdf_point(page, nx1, ny1);
 
-            let i0 = (self.api.text_get_char_index_at_pos)(text_page, px0, py0, 18.0, 18.0);
-            let i1 = (self.api.text_get_char_index_at_pos)(text_page, px1, py1, 18.0, 18.0);
+            let i0 = (self.api.text_get_char_index_at_pos)(text_page, px0, py0, 20.0, 20.0);
+            let i1 = (self.api.text_get_char_index_at_pos)(text_page, px1, py1, 20.0, 20.0);
 
             let result = if i0 >= 0 && i1 >= 0 {
                 let start = i0.min(i1);
                 let count = (i0 - i1).abs() + 1;
                 let text = self.read_text_range(text_page, start, count);
-                let rects = self.read_norm_rects(text_page, start, count, pw, ph);
+                let rects = self.read_norm_rects(page, text_page, start, count);
                 (text, rects)
             } else {
                 (String::new(), Vec::new())
@@ -596,23 +622,17 @@ impl PdfDocument {
 
     unsafe fn read_norm_rects(
         &self,
+        page: FpdfPage,
         text_page: FpdfTextPage,
         start: c_int,
         count: c_int,
-        pw: f64,
-        ph: f64,
     ) -> Vec<NormRect> {
         let n = (self.api.text_count_rects)(text_page, start, count).max(0);
         let mut rects = Vec::with_capacity(n as usize);
         for i in 0..n {
             let (mut l, mut t, mut r, mut b) = (0.0, 0.0, 0.0, 0.0);
             if (self.api.text_get_rect)(text_page, i, &mut l, &mut t, &mut r, &mut b) != 0 {
-                rects.push(NormRect {
-                    x0: (l / pw) as f32,
-                    y0: (1.0 - (t / ph)) as f32,
-                    x1: (r / pw) as f32,
-                    y1: (1.0 - (b / ph)) as f32,
-                });
+                rects.push(self.pdf_rect_to_norm(page, l, t, r, b));
             }
         }
         rects
@@ -631,8 +651,6 @@ impl PdfDocument {
             if page.is_null() {
                 return matches;
             }
-            let pw = (self.api.get_page_width)(page).max(1.0);
-            let ph = (self.api.get_page_height)(page).max(1.0);
             let text_page = (self.api.text_load_page)(page);
             if text_page.is_null() {
                 (self.api.close_page)(page);
@@ -645,11 +663,8 @@ impl PdfDocument {
                     let idx = (self.api.text_get_sch_result_index)(sch);
                     let cnt = (self.api.text_get_sch_count)(sch);
                     if idx >= 0 && cnt > 0 {
-                        let rects = self.read_norm_rects(text_page, idx, cnt, pw, ph);
-                        matches.push(SearchMatch {
-                            page_index,
-                            rects,
-                        });
+                        let rects = self.read_norm_rects(page, text_page, idx, cnt);
+                        matches.push(SearchMatch { page_index, rects });
                     }
                 }
                 (self.api.text_find_close)(sch);
@@ -682,8 +697,6 @@ impl PdfDocument {
             if page.is_null() {
                 return Err("Failed to load page for highlight.".to_string());
             }
-            let pw = (self.api.get_page_width)(page) as f32;
-            let ph = (self.api.get_page_height)(page) as f32;
 
             let annot = (self.api.page_create_annot)(page, FPDF_ANNOT_HIGHLIGHT);
             if annot.is_null() {
@@ -691,16 +704,21 @@ impl PdfDocument {
                 return Err("Failed to create PDF highlight annotation.".to_string());
             }
 
+            let _ = (self.api.annot_set_flags)(annot, FPDF_ANNOT_FLAG_PRINT);
+
             let mut min_x = f32::INFINITY;
             let mut min_y = f32::INFINITY;
             let mut max_x = f32::NEG_INFINITY;
             let mut max_y = f32::NEG_INFINITY;
 
             for nr in rects {
-                let left = nr.x0.min(nr.x1) * pw;
-                let right = nr.x0.max(nr.x1) * pw;
-                let top = (1.0 - nr.y0.min(nr.y1)) * ph;
-                let bottom = (1.0 - nr.y0.max(nr.y1)) * ph;
+                let (p0x, p0y) = self.norm_to_pdf_point(page, nr.x0.min(nr.x1), nr.y0.min(nr.y1));
+                let (p1x, p1y) = self.norm_to_pdf_point(page, nr.x0.max(nr.x1), nr.y0.max(nr.y1));
+
+                let left = (p0x.min(p1x)) as f32;
+                let right = (p0x.max(p1x)) as f32;
+                let bottom = (p0y.min(p1y)) as f32;
+                let top = (p0y.max(p1y)) as f32;
 
                 min_x = min_x.min(left);
                 max_x = max_x.max(right);
@@ -717,7 +735,7 @@ impl PdfDocument {
                     x4: right,
                     y4: bottom,
                 };
-                (self.api.annot_append_attachment_points)(annot, &quad);
+                let _ = (self.api.annot_append_attachment_points)(annot, &quad);
             }
 
             let bounds = FsRectF {
@@ -726,8 +744,8 @@ impl PdfDocument {
                 right: max_x,
                 bottom: min_y,
             };
-            (self.api.annot_set_rect)(annot, &bounds);
-            (self.api.annot_set_color)(annot, FPDF_ANNOT_COLORTYPE_COLOR, r, g, b, alpha as c_uint);
+            let _ = (self.api.annot_set_rect)(annot, &bounds);
+            let _ = (self.api.annot_set_color)(annot, FPDF_ANNOT_COLORTYPE_COLOR, r, g, b, alpha as c_uint);
             (self.api.page_close_annot)(annot);
             (self.api.close_page)(page);
         }
@@ -736,7 +754,8 @@ impl PdfDocument {
     }
 
     /// Adds a standard PDF `/Ink` annotation (used for both Pen strokes and Freehand Highlighter).
-    /// Readable and erasable in any PDF viewer.
+    /// Writes both standard `/InkList` metadata AND a stroked appearance path object so strokes
+    /// render immediately in PDFium as well as Chrome, Edge, Acrobat, and other PDF viewers.
     pub fn add_ink_annotation(
         &self,
         page_index: usize,
@@ -757,14 +776,14 @@ impl PdfDocument {
             if page.is_null() {
                 return Err("Failed to load page for ink annotation.".to_string());
             }
-            let pw = (self.api.get_page_width)(page) as f32;
-            let ph = (self.api.get_page_height)(page) as f32;
 
             let annot = (self.api.page_create_annot)(page, FPDF_ANNOT_INK);
             if annot.is_null() {
                 (self.api.close_page)(page);
                 return Err("Failed to create PDF ink annotation.".to_string());
             }
+
+            let _ = (self.api.annot_set_flags)(annot, FPDF_ANNOT_FLAG_PRINT);
 
             let mut pts = Vec::with_capacity(norm_points.len());
             let mut min_x = f32::INFINITY;
@@ -773,8 +792,9 @@ impl PdfDocument {
             let mut max_y = f32::NEG_INFINITY;
 
             for &(nx, ny) in norm_points {
-                let x = nx.clamp(0.0, 1.0) * pw;
-                let y = (1.0 - ny.clamp(0.0, 1.0)) * ph;
+                let (px, py) = self.norm_to_pdf_point(page, nx, ny);
+                let x = px as f32;
+                let y = py as f32;
                 min_x = min_x.min(x);
                 max_x = max_x.max(x);
                 min_y = min_y.min(y);
@@ -784,16 +804,34 @@ impl PdfDocument {
 
             let pad = stroke_width_pts.max(4.0);
             let bounds = FsRectF {
-                left: (min_x - pad).max(0.0),
-                top: (max_y + pad).min(ph),
-                right: (max_x + pad).min(pw),
-                bottom: (min_y - pad).max(0.0),
+                left: min_x - pad,
+                top: max_y + pad,
+                right: max_x + pad,
+                bottom: min_y - pad,
             };
 
-            (self.api.annot_add_ink_stroke)(annot, pts.as_ptr(), pts.len());
-            (self.api.annot_set_rect)(annot, &bounds);
-            (self.api.annot_set_border)(annot, 0.0, 0.0, stroke_width_pts);
-            (self.api.annot_set_color)(annot, FPDF_ANNOT_COLORTYPE_COLOR, r, g, b, alpha as c_uint);
+            // 1. Standard /InkList, /Rect, /BS, /C, /CA for cross-viewer interoperability
+            let _ = (self.api.annot_add_ink_stroke)(annot, pts.as_ptr(), pts.len());
+            let _ = (self.api.annot_set_rect)(annot, &bounds);
+            let _ = (self.api.annot_set_border)(annot, 0.0, 0.0, stroke_width_pts);
+            let _ = (self.api.annot_set_color)(annot, FPDF_ANNOT_COLORTYPE_COLOR, r, g, b, alpha as c_uint);
+
+            // 2. Append stroked path object so PDFium builds a visible /AP /N appearance stream
+            let path_obj = (self.api.pageobj_create_new_path)(pts[0].x, pts[0].y);
+            if !path_obj.is_null() {
+                for pt in &pts[1..] {
+                    let _ = (self.api.path_line_to)(path_obj, pt.x, pt.y);
+                }
+                let _ = (self.api.pageobj_set_stroke_color)(path_obj, r, g, b, alpha as c_uint);
+                let _ = (self.api.pageobj_set_stroke_width)(path_obj, stroke_width_pts);
+                let _ = (self.api.pageobj_set_line_cap)(path_obj, FPDF_LINECAP_ROUND);
+                let _ = (self.api.pageobj_set_line_join)(path_obj, FPDF_LINEJOIN_ROUND);
+                let _ = (self.api.path_set_draw_mode)(path_obj, FPDF_FILLMODE_NONE, 1);
+                if (self.api.annot_append_object)(annot, path_obj) == 0 {
+                    (self.api.pageobj_destroy)(path_obj);
+                }
+            }
+
             (self.api.page_close_annot)(annot);
             (self.api.close_page)(page);
         }
@@ -801,8 +839,8 @@ impl PdfDocument {
         Ok(())
     }
 
-    /// Erases any `/Highlight` or `/Ink` annotation touching the normalized point `(nx, ny)`
-    /// (with a forgiving hit radius). Works on annotations made by PDF as well as other viewers.
+    /// Erases any markup (`/Highlight`, `/Underline`, `/Squiggly`, `/StrikeOut`) or `/Ink`
+    /// annotation touching the normalized point `(nx, ny)`. Works on annotations made in any viewer.
     pub fn erase_annotation_at(&self, page_index: usize, nx: f32, ny: f32, radius_pts: f32) -> bool {
         if page_index >= self.page_count {
             return false;
@@ -812,10 +850,9 @@ impl PdfDocument {
             if page.is_null() {
                 return false;
             }
-            let pw = (self.api.get_page_width)(page) as f32;
-            let ph = (self.api.get_page_height)(page) as f32;
-            let px = nx.clamp(0.0, 1.0) * pw;
-            let py = (1.0 - ny.clamp(0.0, 1.0)) * ph;
+            let (px_d, py_d) = self.norm_to_pdf_point(page, nx, ny);
+            let px = px_d as f32;
+            let py = py_d as f32;
 
             let count = (self.api.page_get_annot_count)(page);
             let mut removed = false;
@@ -836,7 +873,15 @@ impl PdfDocument {
                 let has_rect = (self.api.annot_get_rect)(annot, &mut rect) != 0;
                 (self.api.page_close_annot)(annot);
 
-                if has_rect && (subtype == FPDF_ANNOT_HIGHLIGHT || subtype == FPDF_ANNOT_INK) {
+                let erasable = matches!(
+                    subtype,
+                    FPDF_ANNOT_HIGHLIGHT
+                        | FPDF_ANNOT_UNDERLINE
+                        | FPDF_ANNOT_SQUIGGLY
+                        | FPDF_ANNOT_STRIKEOUT
+                        | FPDF_ANNOT_INK
+                );
+                if has_rect && erasable {
                     let min_x = rect.left.min(rect.right) - radius_pts;
                     let max_x = rect.left.max(rect.right) + radius_pts;
                     let min_y = rect.bottom.min(rect.top) - radius_pts;
