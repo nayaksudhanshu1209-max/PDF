@@ -379,6 +379,7 @@ impl WindowApp {
     }
 
     fn toggle_fullscreen(&mut self) {
+        let anchors = self.state.capture_all_anchors(self.dip_w(), self.viewport_h());
         self.state.fullscreen = !self.state.fullscreen;
         unsafe {
             if self.state.fullscreen {
@@ -424,7 +425,11 @@ impl WindowApp {
                 );
             }
         }
+        let new_vw = self.dip_w();
+        let new_vh = self.viewport_h();
+        self.state.restore_all_anchors(&anchors, new_vw, new_vh);
         self.apply_dwm_styling();
+        self.schedule_mem_trim();
         self.request_redraw();
     }
 
@@ -772,13 +777,14 @@ impl WindowApp {
             UiAction::ZoomOut => self.adjust_zoom_center(1.0 / 1.18),
             UiAction::CycleFitMode => {
                 if let Some(doc) = self.state.current_doc_mut() {
+                    let anchor = doc.capture_anchor(vw, vh);
                     let next = match doc.fit_mode {
                         FitMode::FitWidth => FitMode::FitPage,
                         FitMode::FitPage => FitMode::FitScreen,
                         FitMode::FitScreen | FitMode::Custom => FitMode::FitWidth,
                     };
                     doc.fit_mode = next;
-                    doc.scroll_x = 0.0;
+                    doc.restore_anchor(anchor, vw, vh);
                     let label = match next {
                         FitMode::FitWidth => "Fit to Width",
                         FitMode::FitPage => "Fit to Page",
@@ -787,6 +793,7 @@ impl WindowApp {
                     };
                     self.state.set_toast(label);
                     self.ensure_anim_timer();
+                    self.schedule_mem_trim();
                 }
             }
             UiAction::OpenPageJump => {
@@ -798,12 +805,12 @@ impl WindowApp {
             }
             UiAction::ToggleViewMode => {
                 if let Some(doc) = self.state.current_doc_mut() {
-                    let cur_page = doc.current_page_index(vw, vh);
+                    let anchor = doc.capture_anchor(vw, vh);
                     doc.view_mode = match doc.view_mode {
                         ViewMode::SinglePage => ViewMode::TwoPage,
                         ViewMode::TwoPage => ViewMode::SinglePage,
                     };
-                    doc.scroll_y = doc.page_top_y(cur_page, vw, vh);
+                    doc.restore_anchor(anchor, vw, vh);
                     let msg = if doc.view_mode == ViewMode::TwoPage {
                         "Two-Page View"
                     } else {
@@ -811,15 +818,19 @@ impl WindowApp {
                     };
                     self.state.set_toast(msg);
                     self.ensure_anim_timer();
+                    self.schedule_mem_trim();
                 }
             }
             UiAction::RotatePage => {
                 if let Some(doc) = self.state.current_doc_mut() {
+                    let anchor = doc.capture_anchor(vw, vh);
                     doc.rotation = (doc.rotation + 1) % 4;
                     doc.switcher_thumb = None;
+                    doc.restore_anchor(anchor, vw, vh);
                 }
                 self.state.page_cache.clear();
                 self.state.thumb_cache.clear();
+                self.schedule_mem_trim();
             }
             UiAction::ToggleSearch => {
                 self.state.search_open = !self.state.search_open;
@@ -1699,10 +1710,14 @@ impl WindowApp {
                 v if v == VK_OEM_PLUS.0 => self.adjust_zoom_center(1.18),
                 v if v == VK_OEM_MINUS.0 => self.adjust_zoom_center(1.0 / 1.18),
                 0x30 => {                                                      // Ctrl+0 Fit Width
+                    let vw = self.dip_w();
+                    let vh = self.viewport_h();
                     if let Some(doc) = self.state.current_doc_mut() {
+                        let anchor = doc.capture_anchor(vw, vh);
                         doc.fit_mode = FitMode::FitWidth;
-                        doc.scroll_x = 0.0;
+                        doc.restore_anchor(anchor, vw, vh);
                     }
+                    self.schedule_mem_trim();
                     self.request_redraw();
                 }
                 _ => {}
@@ -1971,14 +1986,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
 
         WM_SIZE => {
-            app.phys_w = ((lparam.0 & 0xFFFF) as u32).max(1);
-            app.phys_h = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
+            // SIZE_MINIMIZED == 1: ignore minimized 0x0 client size so scroll/page position is untouched
+            let raw_w = (lparam.0 & 0xFFFF) as u32;
+            let raw_h = ((lparam.0 >> 16) & 0xFFFF) as u32;
+            if wparam.0 == 1 || raw_w == 0 || raw_h == 0 {
+                return LRESULT(0);
+            }
+            let anchors = app.state.capture_all_anchors(app.dip_w(), app.viewport_h());
+            app.phys_w = raw_w;
+            app.phys_h = raw_h;
             app.ui.resize(app.phys_w, app.phys_h, app.dpi);
+            let new_vw = app.dip_w();
+            let new_vh = app.viewport_h();
+            app.state.restore_all_anchors(&anchors, new_vw, new_vh);
+            app.schedule_mem_trim();
             app.request_redraw();
             LRESULT(0)
         }
 
         WM_DPICHANGED => {
+            let anchors = app.state.capture_all_anchors(app.dip_w(), app.viewport_h());
             app.dpi = ((wparam.0 & 0xFFFF) as u32).max(96) as f32;
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
@@ -1991,6 +2018,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 SWP_NOZORDER | SWP_NOOWNERZORDER,
             );
             app.ui.resize(app.phys_w, app.phys_h, app.dpi);
+            let new_vw = app.dip_w();
+            let new_vh = app.viewport_h();
+            app.state.restore_all_anchors(&anchors, new_vw, new_vh);
+            app.schedule_mem_trim();
             app.request_redraw();
             LRESULT(0)
         }

@@ -137,11 +137,29 @@ pub struct SavedDocPosition {
     pub page_index: usize,
     pub scroll_y: f32,
     pub scroll_x: f32,
+    #[serde(default)]
+    pub anchor_rel_y: Option<f32>,
     pub zoom: f32,
     pub fit_mode: FitMode,
     pub view_mode: ViewMode,
     pub rotation: u8,
     pub last_opened_unix: u64,
+}
+
+/// Resolution- and window-size-independent reading anchor.
+#[derive(Debug, Clone, Copy)]
+pub enum AnchorOffset {
+    /// Viewport top sits `gap` DIPs above the top edge of `page_index`.
+    AboveTop(f32),
+    /// Viewport top sits at fractional offset `frac` in `0.0..1.0` inside `page_index`.
+    InsideFrac(f32),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ViewportAnchor {
+    pub page_index: usize,
+    pub offset: AnchorOffset,
+    pub rel_x: f32,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -864,25 +882,34 @@ impl OpenDocument {
         (p.y - CANVAS_PAD_DIP * 0.5).max(0.0)
     }
 
-    /// Determines the 0-based page index centered in the viewport.
-    pub fn current_page_index(&self, viewport_w: f32, viewport_h: f32) -> usize {
+    /// Captures a window-size-independent anchor for the exact page and vertical/horizontal
+    /// offset currently at the top of the viewport. Forming an exact mathematical bijection
+    /// with `restore_anchor`, this prevents any page drift across repeated window resizes,
+    /// maximize/restore, fullscreen toggles, DPI changes, rotations, or Fit-mode changes.
+    pub fn capture_anchor(&self, viewport_w: f32, viewport_h: f32) -> ViewportAnchor {
         let count = self.page_count;
         if count == 0 {
-            return 0;
+            return ViewportAnchor {
+                page_index: 0,
+                offset: AnchorOffset::AboveTop(CANVAS_PAD_DIP),
+                rel_x: 0.5,
+            };
         }
         let scale = self.effective_scale(viewport_w, viewport_h, 0);
-        let probe_y = self.scroll_y + viewport_h * 0.35;
         let mut y = CANVAS_PAD_DIP;
+        let mut page_index = count - 1;
 
         match self.view_mode {
             ViewMode::SinglePage => {
                 for i in 0..count {
                     let (_, ph) = self.rotated_pts(i);
-                    let h = ph * scale + PAGE_GAP_DIP;
-                    if probe_y < y + h || i + 1 == count {
-                        return i;
+                    let h = ph * scale;
+                    // First page whose bottom edge extends below `self.scroll_y`
+                    if y + h > self.scroll_y || i + 1 == count {
+                        page_index = i;
+                        break;
                     }
-                    y += h;
+                    y += h + PAGE_GAP_DIP;
                 }
             }
             ViewMode::TwoPage => {
@@ -894,11 +921,90 @@ impl OpenDocument {
                     } else {
                         0.0
                     };
-                    let h = ph1.max(ph2) * scale + PAGE_GAP_DIP;
-                    if probe_y < y + h || i + 2 >= count {
+                    let row_h = ph1.max(ph2) * scale;
+                    if y + row_h > self.scroll_y || i + 2 >= count {
+                        page_index = i;
+                        break;
+                    }
+                    y += row_h + PAGE_GAP_DIP;
+                    i += 2;
+                }
+            }
+        }
+
+        let p = self.page_placement(page_index, viewport_w, viewport_h);
+        let offset = if self.scroll_y <= p.y {
+            AnchorOffset::AboveTop((p.y - self.scroll_y).clamp(0.0, CANVAS_PAD_DIP))
+        } else {
+            AnchorOffset::InsideFrac(((self.scroll_y - p.y) / p.h.max(1.0)).clamp(0.0, 0.9999))
+        };
+        let rel_x = ((self.scroll_x + viewport_w * 0.5 - p.x) / p.w.max(1.0)).clamp(0.0, 1.0);
+        ViewportAnchor {
+            page_index,
+            offset,
+            rel_x,
+        }
+    }
+
+    /// Restores `scroll_y` and `scroll_x` from a previously captured `ViewportAnchor` at the
+    /// new `(viewport_w, viewport_h)` so the exact page and line stay locked in place.
+    pub fn restore_anchor(&mut self, anchor: ViewportAnchor, viewport_w: f32, viewport_h: f32) {
+        if self.page_count == 0 {
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+            return;
+        }
+        let target = anchor.page_index.min(self.page_count - 1);
+        let p = self.page_placement(target, viewport_w, viewport_h);
+        self.scroll_y = match anchor.offset {
+            AnchorOffset::AboveTop(gap) => (p.y - gap).max(0.0),
+            AnchorOffset::InsideFrac(frac) => (p.y + frac.clamp(0.0, 0.9999) * p.h).max(0.0),
+        };
+        self.scroll_x = if self.fit_mode == FitMode::Custom {
+            (p.x + anchor.rel_x * p.w - viewport_w * 0.5).max(0.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Determines the 0-based page index currently being read in the viewport.
+    /// Caps the probe offset relative to page height so shrinking the window never makes the
+    /// displayed page number jump ahead when pages become shorter than the window height.
+    pub fn current_page_index(&self, viewport_w: f32, viewport_h: f32) -> usize {
+        let count = self.page_count;
+        if count == 0 {
+            return 0;
+        }
+        let scale = self.effective_scale(viewport_w, viewport_h, 0);
+        let mut y = CANVAS_PAD_DIP;
+
+        match self.view_mode {
+            ViewMode::SinglePage => {
+                for i in 0..count {
+                    let (_, ph) = self.rotated_pts(i);
+                    let page_h = ph * scale;
+                    let probe_y = self.scroll_y + (viewport_h * 0.25).min(page_h * 0.45);
+                    if probe_y < y + page_h + PAGE_GAP_DIP || i + 1 == count {
                         return i;
                     }
-                    y += h;
+                    y += page_h + PAGE_GAP_DIP;
+                }
+            }
+            ViewMode::TwoPage => {
+                let mut i = 0;
+                while i < count {
+                    let (_, ph1) = self.rotated_pts(i);
+                    let ph2 = if i + 1 < count {
+                        self.rotated_pts(i + 1).1
+                    } else {
+                        0.0
+                    };
+                    let row_h = ph1.max(ph2) * scale;
+                    let probe_y = self.scroll_y + (viewport_h * 0.25).min(row_h * 0.45);
+                    if probe_y < y + row_h + PAGE_GAP_DIP || i + 2 >= count {
+                        return i;
+                    }
+                    y += row_h + PAGE_GAP_DIP;
                     i += 2;
                 }
             }
@@ -907,10 +1013,16 @@ impl OpenDocument {
     }
 
     pub fn to_saved_position(&self, viewport_w: f32, viewport_h: f32) -> SavedDocPosition {
+        let anchor = self.capture_anchor(viewport_w, viewport_h);
+        let encoded_rel_y = match anchor.offset {
+            AnchorOffset::AboveTop(gap) => -gap,
+            AnchorOffset::InsideFrac(frac) => frac,
+        };
         SavedDocPosition {
-            page_index: self.current_page_index(viewport_w, viewport_h),
+            page_index: anchor.page_index,
             scroll_y: self.scroll_y,
             scroll_x: self.scroll_x,
+            anchor_rel_y: Some(encoded_rel_y),
             zoom: self.zoom,
             fit_mode: self.fit_mode,
             view_mode: self.view_mode,
@@ -1101,6 +1213,31 @@ impl AppState {
         self.search_job = None;
     }
 
+    /// Captures reading anchors for all open documents before a viewport size / DPI change.
+    pub fn capture_all_anchors(&self, viewport_w: f32, viewport_h: f32) -> Vec<(u64, ViewportAnchor)> {
+        self.docs
+            .iter()
+            .map(|d| (d.id, d.capture_anchor(viewport_w, viewport_h)))
+            .collect()
+    }
+
+    /// Restores reading anchors for all open documents after a viewport size / DPI change.
+    pub fn restore_all_anchors(
+        &mut self,
+        anchors: &[(u64, ViewportAnchor)],
+        viewport_w: f32,
+        viewport_h: f32,
+    ) {
+        for &(doc_id, anchor) in anchors {
+            if let Some(doc) = self.docs.iter_mut().find(|d| d.id == doc_id) {
+                doc.restore_anchor(anchor, viewport_w, viewport_h);
+            }
+        }
+        if let Some(doc) = self.current_doc() {
+            self.last_observed_page = doc.current_page_index(viewport_w, viewport_h);
+        }
+    }
+
     /// Parks all clean (`!dirty`) PDFium document handles to drop PDFium internal memory to ~0 MB.
     pub fn park_clean_docs(&mut self) -> bool {
         let mut parked_any = false;
@@ -1122,13 +1259,10 @@ impl AppState {
         }
     }
 
-    /// Opens a PDF file (or switches to it if already open) and restores its saved reading position.
+    /// Opens a PDF file as a new independent document view (allowing the same PDF to be opened
+    /// multiple times on different pages simultaneously) and restores its saved reading position.
     pub fn open_file(&mut self, path: &Path, viewport_w: f32, viewport_h: f32) -> Result<(), String> {
         let key = normalize_path_key(path);
-        if let Some(existing) = self.docs.iter().position(|d| d.path_key == key) {
-            self.switch_to_doc(existing, viewport_w, viewport_h);
-            return Ok(());
-        }
 
         self.cancel_search_job();
         self.record_active_doc_position(viewport_w, viewport_h);
@@ -1139,14 +1273,30 @@ impl AppState {
 
         let mut open_doc = OpenDocument::open(id, self.api.clone(), path, saved.as_ref())?;
         if let Some(pos) = saved {
-            if pos.scroll_y <= 0.5 && pos.page_index > 0 {
+            if let Some(rel) = pos.anchor_rel_y {
+                let offset = if rel < 0.0 {
+                    AnchorOffset::AboveTop((-rel).clamp(0.0, CANVAS_PAD_DIP))
+                } else {
+                    AnchorOffset::InsideFrac(rel.clamp(0.0, 0.9999))
+                };
+                open_doc.restore_anchor(
+                    ViewportAnchor {
+                        page_index: pos.page_index,
+                        offset,
+                        rel_x: 0.5,
+                    },
+                    viewport_w,
+                    viewport_h,
+                );
+            } else if pos.page_index > 0 {
                 open_doc.scroll_y = open_doc.page_top_y(pos.page_index, viewport_w, viewport_h);
             }
         }
 
-        // Park previous doc's PDFium handle immediately to keep RAM minimal across multiple open PDFs
+        // Park previous doc's PDFium handle immediately & refresh its Dynamic Island thumbnail for its current page
         if let Some(prev) = self.docs.get_mut(self.active_doc) {
             prev.park_handle();
+            prev.switcher_thumb = None;
         }
         self.page_cache.clear();
         self.thumb_cache.clear();
@@ -1172,6 +1322,7 @@ impl AppState {
 
         if let Some(prev) = self.docs.get_mut(self.active_doc) {
             prev.park_handle();
+            prev.switcher_thumb = None;
         }
         self.page_cache.clear();
         self.thumb_cache.clear();
