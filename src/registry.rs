@@ -33,7 +33,7 @@ fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(),
         let status = RegCreateKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(subkey_w.as_ptr()),
-            0,
+            None,
             PCWSTR::null(),
             REG_OPTION_NON_VOLATILE,
             KEY_WRITE,
@@ -53,7 +53,7 @@ fn set_hkcu_sz(subkey: &str, value_name: Option<&str>, data: &str) -> Result<(),
         let set_status = RegSetValueExW(
             hkey,
             name_ptr,
-            0,
+            None,
             REG_SZ,
             Some(wide_to_bytes(&data_w)),
         );
@@ -129,7 +129,7 @@ pub fn unregister_pdf_association() -> Result<(), String> {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(open_with_key.as_ptr()),
-            0,
+            None,
             KEY_WRITE,
             &mut hkey,
         )
@@ -143,7 +143,7 @@ pub fn unregister_pdf_association() -> Result<(), String> {
         if RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(reg_apps_key.as_ptr()),
-            0,
+            None,
             KEY_WRITE,
             &mut hreg,
         )
@@ -167,7 +167,7 @@ pub fn is_registered() -> bool {
         let ok = RegOpenKeyExW(
             HKEY_CURRENT_USER,
             PCWSTR(key_w.as_ptr()),
-            0,
+            None,
             KEY_READ,
             &mut hkey,
         )
@@ -187,7 +187,7 @@ pub fn open_default_apps_settings(hwnd: HWND) -> Result<(), String> {
     unsafe {
         // Opens directly to PDF's association page on Windows 11; falls back cleanly on Windows 10
         let res = ShellExecuteW(
-            hwnd,
+            Some(hwnd),
             w!("open"),
             w!("ms-settings:defaultapps?registeredAppUser=PDF"),
             PCWSTR::null(),
@@ -196,7 +196,7 @@ pub fn open_default_apps_settings(hwnd: HWND) -> Result<(), String> {
         );
         if (res.0 as isize) <= 32 {
             let fallback = ShellExecuteW(
-                hwnd,
+                Some(hwnd),
                 w!("open"),
                 w!("ms-settings:defaultapps"),
                 PCWSTR::null(),

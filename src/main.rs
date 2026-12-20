@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
-    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HMENU, HTBOTTOM,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HTBOTTOM,
     HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
     HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR,
     MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED,
@@ -159,14 +159,14 @@ impl WindowApp {
 
     fn request_redraw(&self) {
         unsafe {
-            let _ = InvalidateRect(self.hwnd, None, false);
+            let _ = InvalidateRect(Some(self.hwnd), None, false);
         }
     }
 
     fn ensure_anim_timer(&mut self) {
         if !self.anim_timer_active {
             unsafe {
-                SetTimer(self.hwnd, ANIM_TIMER_ID, 16, None);
+                SetTimer(Some(self.hwnd), ANIM_TIMER_ID, 16, None);
             }
             self.anim_timer_active = true;
             self.state.last_frame_time = Instant::now();
@@ -176,7 +176,7 @@ impl WindowApp {
     fn stop_anim_timer(&mut self) {
         if self.anim_timer_active {
             unsafe {
-                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+                let _ = KillTimer(Some(self.hwnd), ANIM_TIMER_ID);
             }
             self.anim_timer_active = false;
         }
@@ -288,7 +288,7 @@ impl WindowApp {
         let cap_w = to_wide_null("PDF");
         let resp = unsafe {
             MessageBoxW(
-                self.hwnd,
+                Some(self.hwnd),
                 PCWSTR(msg_w.as_ptr()),
                 PCWSTR(cap_w.as_ptr()),
                 MB_YESNOCANCEL | MB_ICONQUESTION,
@@ -329,7 +329,7 @@ impl WindowApp {
                     SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP.0 | WS_VISIBLE.0) as isize);
                     let _ = SetWindowPos(
                         self.hwnd,
-                        HWND::default(),
+                        None,
                         r.left,
                         r.top,
                         r.right - r.left,
@@ -349,7 +349,7 @@ impl WindowApp {
                 let h = (r.bottom - r.top).max(480);
                 let _ = SetWindowPos(
                     self.hwnd,
-                    HWND::default(),
+                    None,
                     r.left,
                     r.top,
                     w,
@@ -662,7 +662,7 @@ impl WindowApp {
             },
             UiAction::WinMaximize => self.toggle_maximize(),
             UiAction::WinClose => unsafe {
-                SendMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                SendMessageW(self.hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
             },
             UiAction::OpenFile => self.open_file_dialog(),
             UiAction::SaveFile => {
@@ -960,8 +960,8 @@ impl WindowApp {
 
             let mut printed = 0usize;
             if StartDocW(hdc, &di) > 0 {
-                let dev_w = GetDeviceCaps(hdc, HORZRES).max(1);
-                let dev_h = GetDeviceCaps(hdc, VERTRES).max(1);
+                let dev_w = GetDeviceCaps(Some(hdc), HORZRES).max(1);
+                let dev_h = GetDeviceCaps(Some(hdc), VERTRES).max(1);
                 // Cap rasterization around 2400px longest side to keep print memory light & crisp
                 let max_raster = 2400.0f32;
                 let rot = doc.rotation;
@@ -1729,7 +1729,7 @@ impl WindowApp {
 
         unsafe {
             if let Ok(cur) = LoadCursorW(None, cursor_id) {
-                SetCursor(cur);
+                SetCursor(Some(cur));
             }
         }
     }
@@ -1820,7 +1820,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let suggested = &*(lparam.0 as *const RECT);
             let _ = SetWindowPos(
                 hwnd,
-                HWND::default(),
+                None,
                 suggested.left,
                 suggested.top,
                 suggested.right - suggested.left,
@@ -2030,7 +2030,7 @@ fn show_error_box(hwnd: HWND, msg: &str) {
     let m = to_wide_null(msg);
     let c = to_wide_null("PDF");
     unsafe {
-        MessageBoxW(hwnd, PCWSTR(m.as_ptr()), PCWSTR(c.as_ptr()), MB_OK | MB_ICONERROR);
+        MessageBoxW(Some(hwnd), PCWSTR(m.as_ptr()), PCWSTR(c.as_ptr()), MB_OK | MB_ICONERROR);
     }
 }
 
@@ -2038,7 +2038,7 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * 2;
     unsafe {
-        if OpenClipboard(hwnd).is_err() {
+        if OpenClipboard(Some(hwnd)).is_err() {
             return;
         }
         let _ = EmptyClipboard();
@@ -2049,7 +2049,7 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
                 let _ = GlobalUnlock(hmem);
                 let _ = SetClipboardData(
                     CF_UNICODETEXT_FMT,
-                    windows::Win32::Foundation::HANDLE(hmem.0),
+                    Some(windows::Win32::Foundation::HANDLE(hmem.0)),
                 );
             }
         }
@@ -2158,8 +2158,8 @@ fn forward_to_existing_instance(args: &[PathBuf]) -> bool {
             SendMessageW(
                 existing,
                 WM_COPYDATA,
-                WPARAM(0),
-                LPARAM(&cds as *const _ as isize),
+                Some(WPARAM(0)),
+                Some(LPARAM(&cds as *const _ as isize)),
             );
         }
         let _ = ShowWindow(existing, SW_RESTORE);
@@ -2209,7 +2209,7 @@ fn main() {
         let hinstance: HINSTANCE = GetModuleHandleW(None)
             .map(|m| m.into())
             .unwrap_or_default();
-        let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let app_icon = LoadIconW(Some(hinstance), PCWSTR(1 as *const u16)).unwrap_or_default();
         let arrow_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
 
         let wc = WNDCLASSEXW {
@@ -2234,9 +2234,9 @@ fn main() {
             CW_USEDEFAULT,
             1180,
             820,
-            HWND::default(),
-            HMENU::default(),
-            hinstance,
+            None,
+            None,
+            Some(hinstance),
             None,
         ) {
             Ok(h) => h,
@@ -2257,7 +2257,7 @@ fn main() {
         // Force WM_NCCALCSIZE to take effect before initial paint
         let _ = SetWindowPos(
             hwnd,
-            HWND::default(),
+            None,
             0,
             0,
             0,
@@ -2275,7 +2275,7 @@ fn main() {
 
         // Pure event-driven Win32 loop: sleeps at 0% CPU & 0% GPU when idle
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

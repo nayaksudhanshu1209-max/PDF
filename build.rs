@@ -4,7 +4,8 @@ use std::path::Path;
 fn svg_to_ico(svg_path: &str, ico_path: &str) {
     let svg_data = std::fs::read(svg_path).expect("failed to read SVG icon");
     let opt = resvg::usvg::Options::default();
-    let tree = resvg::usvg::Tree::from_data(&svg_data, &opt).expect("invalid SVG");
+    let resolvers = resvg::usvg::Resolvers::default();
+    let tree = resvg::usvg::Tree::from_data(&svg_data, &opt, &resolvers).expect("invalid SVG");
     let mut icon_dir = ico::IconDir::new(ico::ResourceType::Icon);
 
     for &size in &[16u32, 24, 32, 48, 64, 128, 256] {

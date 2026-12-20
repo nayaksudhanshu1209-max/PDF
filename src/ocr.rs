@@ -102,7 +102,7 @@ pub fn spawn_ocr_job(
         // Wake the Win32 WaitMessage loop immediately with zero polling
         unsafe {
             let target = HWND(hwnd_raw as *mut core::ffi::c_void);
-            let _ = PostMessageW(target, WM_APP_OCR_DONE, WPARAM(0), LPARAM(0));
+            let _ = PostMessageW(Some(target), WM_APP_OCR_DONE, WPARAM(0), LPARAM(0));
         }
     });
 
@@ -191,7 +191,7 @@ fn recognize_bgra_on_worker(
         .RecognizeAsync(&bitmap)
         .map_err(|e| format!("OcrEngine::RecognizeAsync failed: {}", e))?;
     let ocr_res = async_op
-        .get()
+        .join()
         .map_err(|e| format!("OCR recognition failed: {}", e))?;
 
     let inv_w = 1.0 / (work_w as f32);

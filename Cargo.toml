@@ -14,7 +14,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
 [dependencies.windows]
-version = "0.58"
+version = "0.101"
 features = [
     "Foundation",
     "Foundation_Collections",
