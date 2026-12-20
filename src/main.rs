@@ -49,7 +49,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
     GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
@@ -58,7 +58,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR,
     MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED,
     SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR,
-    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
     WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
     WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
@@ -1121,6 +1121,38 @@ impl WindowApp {
         }
     }
 
+    /// Updates Dynamic Island hover state against the full-height title pill (0..TITLEBAR_H)
+    /// and the exact tab-count target rect docked flush at TITLEBAR_H (zero gap, no fixed area,
+    /// no shrink/expand flicker).
+    fn update_island_hover(&mut self, x: f32, y: f32) {
+        if self.state.docs.len() <= 1
+            || self.state.fullscreen
+            || self.state.modal != ActiveModal::None
+        {
+            if self.state.island_hover_title || self.state.island_hover_panel {
+                self.state.island_hover_title = false;
+                self.state.island_hover_panel = false;
+                self.ensure_anim_timer();
+            }
+            return;
+        }
+        let over_title = rect_contains(self.ui.layout.title_hit_rect, x, y);
+        let target_panel = ui::dynamic_island_target_rect(
+            self.state.docs.len(),
+            self.dip_w(),
+            TITLEBAR_H,
+        );
+        let over_panel = (self.state.island_open || self.state.island_anim > 0.01)
+            && rect_contains(target_panel, x, y);
+        if over_title != self.state.island_hover_title
+            || over_panel != self.state.island_hover_panel
+        {
+            self.state.island_hover_title = over_title;
+            self.state.island_hover_panel = over_panel;
+            self.ensure_anim_timer();
+        }
+    }
+
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.state.cursor_x = x;
         self.state.cursor_y = y;
@@ -1152,24 +1184,7 @@ impl WindowApp {
         }
 
         // Dynamic Island hover tracking (strictly inactive when 0 or 1 PDF open)
-        if self.state.docs.len() > 1 && !self.state.fullscreen && self.state.modal == ActiveModal::None {
-            let over_title = rect_contains(self.ui.layout.title_hit_rect, x, y);
-            // Generous bridge zone between centered title and island panel so cursor travels smoothly
-            let bridge = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                left: self.ui.layout.island_panel_rect.left.min(self.ui.layout.title_hit_rect.left),
-                top: TITLEBAR_H - 8.0,
-                right: self.ui.layout.island_panel_rect.right.max(self.ui.layout.title_hit_rect.right),
-                bottom: self.ui.layout.island_panel_rect.bottom + 8.0,
-            };
-            let over_panel = self.state.island_anim > 0.05 && rect_contains(bridge, x, y);
-            if over_title != self.state.island_hover_title
-                || over_panel != self.state.island_hover_panel
-            {
-                self.state.island_hover_title = over_title;
-                self.state.island_hover_panel = over_panel;
-                self.ensure_anim_timer();
-            }
-        }
+        self.update_island_hover(x, y);
 
         // Active hand pan (Space+Drag or Middle-Drag)
         if self.state.is_panning {
@@ -1575,18 +1590,31 @@ impl WindowApp {
             return;
         }
 
-        // Dynamic Island Ctrl+Tab / Ctrl+Shift+Tab switcher (strictly only when 2+ PDFs open)
+        // Dynamic Island Ctrl+Tab / Ctrl+Shift+Tab live switcher (strictly only when 2+ PDFs open):
+        // Selects the next/previous tab AND immediately displays that PDF in the main viewer while
+        // keeping the Dynamic Island open until Ctrl is released.
         if ctrl && vk == VK_TAB.0 && self.state.docs.len() > 1 {
             let n = self.state.docs.len();
-            if !self.state.island_ctrl_held {
-                self.state.island_ctrl_held = true;
-                self.state.island_selected = self.state.active_doc;
-            }
-            self.state.island_selected = if shift {
-                (self.state.island_selected + n - 1) % n
+            let base = if self.state.island_ctrl_held {
+                self.state.island_selected
             } else {
-                (self.state.island_selected + 1) % n
+                self.state.island_ctrl_held = true;
+                self.state.active_doc
             };
+            let next = if shift {
+                (base + n - 1) % n
+            } else {
+                (base + 1) % n
+            };
+            let vw = self.dip_w();
+            let vh = self.viewport_h();
+            self.cancel_search();
+            self.state.switch_to_doc(next, vw, vh);
+            self.state.island_selected = next;
+            // Make Dynamic Island visible immediately on the first Ctrl+Tab frame
+            if self.state.island_anim < 0.40 {
+                self.state.island_anim = 0.40;
+            }
             self.ensure_anim_timer();
             self.request_redraw();
             return;
@@ -1749,14 +1777,17 @@ impl WindowApp {
         if vk == VK_SPACE.0 {
             self.state.space_held = false;
         }
-        // When user releases Ctrl after Ctrl+Tab switching, commit the selected PDF & collapse Dynamic Island
+        // When user releases Ctrl after Ctrl+Tab switching, collapse Dynamic Island leaving the selected PDF open
         if vk == VK_CONTROL.0 && self.state.island_ctrl_held {
             let target = self.state.island_selected;
             self.state.island_ctrl_held = false;
-            let vw = self.dip_w();
-            let vh = self.viewport_h();
-            self.state.switch_to_doc(target, vw, vh);
+            if target != self.state.active_doc {
+                let vw = self.dip_w();
+                let vh = self.viewport_h();
+                self.state.switch_to_doc(target, vw, vh);
+            }
             self.ensure_anim_timer();
+            self.schedule_mem_trim();
             self.request_redraw();
         }
     }
@@ -1808,6 +1839,16 @@ impl WindowApp {
         let w = self.dip_w();
         let h = self.dip_h();
         let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+
+        // Keep the PDF name area in the titlebar (full height 0..TITLEBAR_H) as HTCLIENT when 2+
+        // PDFs are open so hovering the top or bottom of the PDF name never hits HTTOP/HTCAPTION
+        // or triggers WM_MOUSELEAVE flicker.
+        if self.state.docs.len() > 1
+            && self.state.modal == ActiveModal::None
+            && rect_contains(self.ui.layout.title_hit_rect, x, y)
+        {
+            return LRESULT(HTCLIENT as isize);
+        }
 
         // Full window resize handles on all 8 edges when not maximized
         if !maximized {
@@ -1946,6 +1987,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let y = (pt.y as f32) / s;
             app.state.cursor_x = x;
             app.state.cursor_y = y;
+            app.update_island_hover(x, y);
             let act = app.ui.layout.hit_test_action(x, y);
             if act != app.last_hover_action {
                 app.last_hover_action = act;
@@ -2080,11 +2122,46 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.last_hover_action = None;
             app.last_over_chrome = false;
             app.state.mouse_in_edge_zone = false;
-            app.state.island_hover_title = false;
-            app.state.island_hover_panel = false;
+
+            let mut pt = POINT::default();
+            let still_on_island = GetCursorPos(&mut pt).is_ok()
+                && ScreenToClient(hwnd, &mut pt).as_bool()
+                && {
+                    let s = app.scale();
+                    let cx = (pt.x as f32) / s;
+                    let cy = (pt.y as f32) / s;
+                    app.state.docs.len() > 1
+                        && !app.state.fullscreen
+                        && app.state.modal == ActiveModal::None
+                        && (rect_contains(app.ui.layout.title_hit_rect, cx, cy)
+                            || ((app.state.island_open || app.state.island_anim > 0.01)
+                                && rect_contains(
+                                    ui::dynamic_island_target_rect(
+                                        app.state.docs.len(),
+                                        app.dip_w(),
+                                        TITLEBAR_H,
+                                    ),
+                                    cx,
+                                    cy,
+                                )))
+                };
+            if !still_on_island {
+                app.state.island_hover_title = false;
+                app.state.island_hover_panel = false;
+            }
             app.ensure_anim_timer();
             app.request_redraw();
             LRESULT(0)
+        }
+
+        WM_KILLFOCUS => {
+            app.state.space_held = false;
+            if app.state.island_ctrl_held {
+                app.state.island_ctrl_held = false;
+                app.ensure_anim_timer();
+                app.request_redraw();
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
         WM_LBUTTONDOWN => {

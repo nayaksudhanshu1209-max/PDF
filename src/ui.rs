@@ -191,6 +191,52 @@ pub fn mk_rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
     }
 }
 
+/// Estimates pixel width of Segoe UI 13pt SemiBold text so the title pill hugs the PDF name.
+fn estimate_title_text_width(text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        w += match ch {
+            ' ' => 4.0,
+            'i' | 'l' | 'I' | 'j' | 't' | 'f' | 'r' | '1' | '.' | ',' | ':' | ';' | '!' | '|'
+            | ''' | '-' => 4.4,
+            'm' | 'w' | 'M' | 'W' | 'G' | 'O' | 'Q' | '@' | '%' => 10.6,
+            'A'..='Z' => 8.6,
+            c if c.is_ascii() => 7.1,
+            _ => 8.2,
+        };
+    }
+    w
+}
+
+/// Computes the exact full-size bounding rect and per-card width of the Dynamic Island tab switcher
+/// strictly for `doc_count` tabs (2 tabs -> area of 2 tabs, more tabs -> wider, no fixed width).
+/// Docked flush to `top_offset` (bottom of title bar) with zero gap.
+pub fn dynamic_island_metrics(doc_count: usize, win_w: f32, top_offset: f32) -> (D2D_RECT_F, f32) {
+    if doc_count <= 1 {
+        return (mk_rect(0.0, 0.0, 0.0, 0.0), 148.0);
+    }
+    let base_card_w = 148.0f32;
+    let card_h = 182.0f32;
+    let gap = 12.0f32;
+    let pad = 14.0f32;
+    let max_panel_w = (win_w - 48.0).max(200.0);
+    let avail_cards_w = (max_panel_w - pad * 2.0 - ((doc_count - 1) as f32) * gap).max(80.0);
+    let eff_card_w = (avail_cards_w / (doc_count as f32)).clamp(84.0, base_card_w);
+    let panel_w = ((doc_count as f32) * eff_card_w + ((doc_count - 1) as f32) * gap + pad * 2.0)
+        .min(max_panel_w);
+    let panel_h = card_h + pad * 2.0;
+    let panel_x = (win_w - panel_w) * 0.5;
+    let panel_y = top_offset;
+    (
+        mk_rect(panel_x, panel_y, panel_x + panel_w, panel_y + panel_h),
+        eff_card_w,
+    )
+}
+
+pub fn dynamic_island_target_rect(doc_count: usize, win_w: f32, top_offset: f32) -> D2D_RECT_F {
+    dynamic_island_metrics(doc_count, win_w, top_offset).0
+}
+
 pub struct UiRenderer {
     d2d_factory: ID2D1Factory,
     rt: Option<ID2D1HwndRenderTarget>,
@@ -1105,19 +1151,28 @@ impl UiRenderer {
             "PDF".to_string()
         };
 
-        let max_title_w = (win_w - WIN_BTN_W * 6.0 - 40.0).clamp(140.0, 480.0);
-        let title_rect = mk_rect(
-            (win_w - max_title_w) * 0.5,
-            4.0,
-            (win_w + max_title_w) * 0.5,
-            TITLEBAR_H - 4.0,
-        );
-        self.layout.title_hit_rect = title_rect;
+        let display_title = if state.docs.len() > 1 {
+            format!("{}  ▾", title_text)
+        } else {
+            title_text
+        };
 
-        // Subtle pill highlight behind centered title when 2+ PDFs are open and hovered
+        let max_title_w = (win_w - WIN_BTN_W * 6.0 - 40.0).clamp(120.0, 480.0);
+        let pill_w = (estimate_title_text_width(&display_title) + 28.0).clamp(72.0, max_title_w);
+        // Full vertical span (0.0..TITLEBAR_H) eliminates both the top-of-name dead zone and the
+        // bottom gap meeting the tab switcher so hover never drops or flickers.
+        let title_hit = mk_rect(
+            (win_w - pill_w) * 0.5,
+            0.0,
+            (win_w + pill_w) * 0.5,
+            TITLEBAR_H,
+        );
+        self.layout.title_hit_rect = title_hit;
+
+        // Subtle pill highlight behind centered title when 2+ PDFs are open and hovered/active
         if state.docs.len() > 1 && (state.island_hover_title || state.island_open) {
             let pill = D2D1_ROUNDED_RECT {
-                rect: mk_rect(title_rect.left + 16.0, 6.0, title_rect.right - 16.0, TITLEBAR_H - 6.0),
+                rect: mk_rect(title_hit.left + 2.0, 5.0, title_hit.right - 2.0, TITLEBAR_H - 5.0),
                 radiusX: 8.0,
                 radiusY: 8.0,
             };
@@ -1125,17 +1180,12 @@ impl UiRenderer {
             rt.FillRoundedRectangle(&pill, brush);
         }
 
-        let display_title = if state.docs.len() > 1 {
-            format!("{}  ▾", title_text)
-        } else {
-            title_text
-        };
         self.draw_str(
             rt,
             brush,
             &display_title,
             &self.fmt_title,
-            title_rect,
+            mk_rect(title_hit.left + 8.0, 2.0, title_hit.right - 8.0, TITLEBAR_H - 2.0),
             palette.text_primary,
         );
 
@@ -1987,36 +2037,41 @@ impl UiRenderer {
         if count <= 1 {
             return;
         }
-        let card_w = 148.0;
         let card_h = 182.0;
         let gap = 12.0;
         let pad = 14.0;
-        let max_panel_w = (win_w - 64.0).max(260.0);
-        let desired_w = (count as f32) * card_w + ((count - 1) as f32) * gap + pad * 2.0;
-        let panel_w = desired_w.min(max_panel_w);
-        let panel_h = card_h + pad * 2.0;
+        let (target_rect, card_w) = dynamic_island_metrics(count, win_w, top_offset);
+        self.layout.island_panel_rect = target_rect;
 
+        let panel_w = target_rect.right - target_rect.left;
+        let panel_h = target_rect.bottom - target_rect.top;
         let t = state.island_anim.clamp(0.0, 1.0);
-        let anim_w = 160.0 + (panel_w - 160.0) * t;
-        let anim_h = 26.0 + (panel_h - 26.0) * t;
+        let title_w = (self.layout.title_hit_rect.right - self.layout.title_hit_rect.left)
+            .clamp(80.0, panel_w);
+        let anim_w = title_w + (panel_w - title_w) * t;
+        let anim_h = (panel_h * t).max(10.0);
         let panel_x = (win_w - anim_w) * 0.5;
-        let panel_y = top_offset + 6.0;
+        let panel_y = target_rect.top; // Flush to bottom of titlebar (zero gap)
         let panel_rect = mk_rect(panel_x, panel_y, panel_x + anim_w, panel_y + anim_h);
-        self.layout.island_panel_rect = panel_rect;
 
-        // Soft drop shadow
+        // Clip at `panel_y` so the panel's top edge connects seamlessly flush to the title bar
+        // while keeping smooth rounded bottom corners.
+        let flush_clip = mk_rect(0.0, panel_y, win_w, panel_y + anim_h + 24.0);
+        rt.PushAxisAlignedClip(&flush_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        // Soft drop shadow (only below the title bar)
         let shadow_rr = D2D1_ROUNDED_RECT {
-            rect: mk_rect(panel_x, panel_y + 6.0, panel_x + anim_w, panel_y + anim_h + 10.0),
-            radiusX: 18.0,
-            radiusY: 18.0,
+            rect: mk_rect(panel_x, panel_y - 12.0, panel_x + anim_w, panel_y + anim_h + 9.0),
+            radiusX: 16.0,
+            radiusY: 16.0,
         };
-        brush.SetColor(&palette.page_shadow.with_alpha(0.45 * t).to_d2d());
+        brush.SetColor(&palette.page_shadow.with_alpha(0.42 * t).to_d2d());
         rt.FillRoundedRectangle(&shadow_rr, brush);
 
         let panel_rr = D2D1_ROUNDED_RECT {
-            rect: panel_rect,
-            radiusX: 18.0,
-            radiusY: 18.0,
+            rect: mk_rect(panel_x, panel_y - 16.0, panel_x + anim_w, panel_y + anim_h),
+            radiusX: 16.0,
+            radiusY: 16.0,
         };
         brush.SetColor(&palette.surface_elevated.with_alpha(0.98 * t).to_d2d());
         rt.FillRoundedRectangle(&panel_rr, brush);
@@ -2024,6 +2079,7 @@ impl UiRenderer {
         rt.DrawRoundedRectangle(&panel_rr, brush, 1.2, None);
 
         if t < 0.35 {
+            rt.PopAxisAlignedClip();
             return;
         }
 
@@ -2104,7 +2160,8 @@ impl UiRenderer {
 
             if let Some(thumb) = &state.docs[idx].switcher_thumb {
                 let sz = thumb.GetSize();
-                let sc = (116.0 / sz.width.max(1.0)).min(126.0 / sz.height.max(1.0));
+                let max_img_w = (card_w - 24.0).max(48.0);
+                let sc = (max_img_w / sz.width.max(1.0)).min(126.0 / sz.height.max(1.0));
                 let dw = sz.width * sc;
                 let dh = sz.height * sc;
                 let ix = cx + (card_w - dw) * 0.5;
@@ -2178,6 +2235,7 @@ impl UiRenderer {
             }
         }
 
+        rt.PopAxisAlignedClip();
         rt.PopAxisAlignedClip();
     }
 
