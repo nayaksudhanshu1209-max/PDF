@@ -11,7 +11,7 @@ use crate::pdfium::{NormRect, PdfDocument, PdfiumApi, SearchMatch};
 use crate::theme::{PdfColorMode, ThemePreset};
 
 /// Ultra-lean fixed-grid tile cache budget for visible page strips (~4.5 MB cap).
-pub const PAGE_CACHE_MAX_BYTES: usize = 4_500_000;
+pub const PAGE_CACHE_MAX_BYTES: usize = 12 * 1024 * 1024;
 /// Ultra-lean bitmap cache budget for lazy thumbnail drawer bitmaps (768 KB cap).
 pub const THUMB_CACHE_MAX_BYTES: usize = 768 * 1024;
 /// Vertical gap between pages in DIPs.
@@ -341,7 +341,17 @@ impl BitmapLruCache {
         out
     }
 
-    /// Evicts cached bitmaps not belonging to `visible_pages` (and optionally stale zoom sizes).
+    /// Ensures the cache budget is large enough to hold the active native-DPI viewport without
+    /// evicting strips mid-frame (prevents scroll stuttering on HiDPI / 4K monitors).
+    pub fn ensure_min_budget(&mut self, min_bytes: usize) {
+        let target = min_bytes.clamp(PAGE_CACHE_MAX_BYTES, 24 * 1024 * 1024);
+        if target > self.max_bytes {
+            self.max_bytes = target;
+        }
+    }
+
+    /// Evicts cached bitmaps far away from the current viewport (keeping visible pages plus
+    /// 1 adjacent page above/below so scrolling back and forth across page breaks never stutters).
     pub fn retain_visible(
         &mut self,
         doc_id: u64,
@@ -354,11 +364,17 @@ impl BitmapLruCache {
                 return false;
             }
             if evict_stale_zoom {
+                visible_dims.iter().any(|&(pi, fw, fh)| {
+                    if k.page_index == pi {
+                        k.full_w == fw && k.full_h == fh
+                    } else {
+                        k.page_index.abs_diff(pi) <= 1
+                    }
+                })
+            } else {
                 visible_dims
                     .iter()
-                    .any(|&(pi, fw, fh)| k.page_index == pi && k.full_w == fw && k.full_h == fh)
-            } else {
-                visible_dims.iter().any(|&(pi, _, _)| k.page_index == pi)
+                    .any(|&(pi, _, _)| k.page_index.abs_diff(pi) <= 1)
             }
         };
         self.order.retain(|k| keep(k));
@@ -1236,17 +1252,6 @@ impl AppState {
         if let Some(doc) = self.current_doc() {
             self.last_observed_page = doc.current_page_index(viewport_w, viewport_h);
         }
-    }
-
-    /// Parks all clean (`!dirty`) PDFium document handles to drop PDFium internal memory to ~0 MB.
-    pub fn park_clean_docs(&mut self) -> bool {
-        let mut parked_any = false;
-        for doc in &mut self.docs {
-            if doc.park_handle() {
-                parked_any = true;
-            }
-        }
-        parked_any
     }
 
     pub fn pdf_color_mode_tag(&self) -> u8 {

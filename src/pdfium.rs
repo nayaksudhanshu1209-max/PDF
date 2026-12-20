@@ -472,6 +472,7 @@ impl PdfDocument {
         tile_w: u32,
         tile_h: u32,
         rotation_quadrants: u8,
+        use_lcd_text: bool,
         buf: &mut Vec<u8>,
     ) -> Result<(), String> {
         if page_index >= self.page_count || tile_w == 0 || tile_h == 0 || full_w == 0 || full_h == 0 {
@@ -500,6 +501,11 @@ impl PdfDocument {
                 return Err("FPDFBitmap_CreateEx failed for tile.".to_string());
             }
             (self.api.bitmap_fill_rect)(bmp, 0, 0, tile_w as c_int, tile_h as c_int, 0xFFFF_FFFF);
+            let flags = if use_lcd_text {
+                FPDF_ANNOT | FPDF_LCD_TEXT
+            } else {
+                FPDF_ANNOT
+            };
             (self.api.render_page_bitmap)(
                 bmp,
                 page,
@@ -508,7 +514,7 @@ impl PdfDocument {
                 full_w as c_int,
                 full_h as c_int,
                 (rotation_quadrants % 4) as c_int,
-                FPDF_ANNOT | FPDF_LCD_TEXT,
+                flags,
             );
             (self.api.bitmap_destroy)(bmp);
             (self.api.close_page)(page);

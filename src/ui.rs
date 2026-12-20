@@ -10,6 +10,7 @@ use windows::Win32::Graphics::Direct2D::Common::{
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
     ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
@@ -581,11 +582,19 @@ impl UiRenderer {
             }
         }
 
-        // Evict off-screen page bitmaps (and stale-zoom tiles once settled) & recycle PDFium periodically
+        // Ensure cache can hold ~1.6x current native-DPI viewport without mid-frame thrashing
+        let viewport_bytes = (phys_w as usize)
+            .saturating_mul(phys_h as usize)
+            .saturating_mul(4);
+        state
+            .page_cache
+            .ensure_min_budget(viewport_bytes.saturating_mul(8) / 5);
+
+        // Evict far off-screen bitmaps (keeping visible + 1 adjacent page) & recycle PDFium gently
         if !state.docs.is_empty() {
             let active_idx = state.active_doc;
             let doc_id = state.docs[active_idx].id;
-            let eff_dpi_scale = scale_dpi.min(1.25);
+            let eff_dpi_scale = scale_dpi.min(3.0);
             let vis_dims: Vec<(usize, u32, u32)> = self
                 .layout
                 .visible_pages
@@ -602,7 +611,9 @@ impl UiRenderer {
             {
                 reclaimed_mem = true;
             }
-            if state.docs[active_idx].recycle_handle_if_needed(24) {
+            // Recycle clean PDFium handle only after ~180 newly rendered strips (~30-40 pages)
+            // so smooth scrolling never hits a reopen stutter while 10,000-page PDFs stay bounded.
+            if state.docs[active_idx].recycle_handle_if_needed(180) {
                 reclaimed_mem = true;
             }
         }
@@ -633,26 +644,47 @@ impl UiRenderer {
         let rotation = state.docs[active_idx].rotation;
         let annot_rev = state.docs[active_idx].annot_revision;
 
+        // Use ClearType LCD subpixel AA on light paper; clean grayscale AA on inverted dark paper
+        let use_lcd_text = !matches!(
+            pdf_color_mode.resolved(palette.is_dark),
+            PdfColorMode::SoftDarkPaper | PdfColorMode::WarmSepiaDark
+        );
+        let eff_dpi_scale = scale_dpi.min(3.0);
+        let inv_scale_dpi = 1.0 / scale_dpi;
+        let is_exact_native = (eff_dpi_scale - scale_dpi).abs() < 0.001;
+
         for p in self.layout.visible_pages.clone() {
-            let sx = p.x - scroll_x;
-            let sy = p.y - scroll_y + top_offset;
-            let page_rect = mk_rect(sx, sy, sx + p.w, sy + p.h);
+            // Snap page origin & dimensions to exact physical pixels so 1:1 native tiles have
+            // zero subpixel bilinear blur (razor-sharp text identical to Edge / Acrobat).
+            let raw_sx = p.x - scroll_x;
+            let raw_sy = p.y - scroll_y + top_offset;
+            let px_sx = (raw_sx * scale_dpi).round();
+            let px_sy = (raw_sy * scale_dpi).round();
+            let full_px_w = (p.w * eff_dpi_scale).round().max(1.0) as u32;
+            let full_px_h = (p.h * eff_dpi_scale).round().max(1.0) as u32;
+
+            let sx = px_sx * inv_scale_dpi;
+            let sy = px_sy * inv_scale_dpi;
+            let disp_w = if is_exact_native {
+                (full_px_w as f32) * inv_scale_dpi
+            } else {
+                p.w
+            };
+            let disp_h = if is_exact_native {
+                (full_px_h as f32) * inv_scale_dpi
+            } else {
+                p.h
+            };
+            let page_rect = mk_rect(sx, sy, sx + disp_w, sy + disp_h);
 
             // Soft drop shadow beneath page
             let shadow_rect = D2D1_ROUNDED_RECT {
-                rect: mk_rect(sx + 2.0, sy + 4.0, sx + p.w + 2.0, sy + p.h + 6.0),
+                rect: mk_rect(sx + 2.0, sy + 4.0, sx + disp_w + 2.0, sy + disp_h + 6.0),
                 radiusX: 3.0,
                 radiusY: 3.0,
             };
             brush.SetColor(&palette.page_shadow.to_d2d());
             rt.FillRoundedRectangle(&shadow_rect, brush);
-
-            // Fixed-grid strip/tile rendering: tile coordinates are 100% invariant under scrolling
-            // so normal scroll ticks hit 100% cache with ~0% CPU/GPU usage, while keeping total
-            // cached bitmaps <= ~4.5 MB even at 500% zoom or on 10,000-page PDFs.
-            let eff_dpi_scale = scale_dpi.min(1.25);
-            let full_px_w = (p.w * eff_dpi_scale).round().max(1.0) as u32;
-            let full_px_h = (p.h * eff_dpi_scale).round().max(1.0) as u32;
 
             // Fill soft page background first in case a tile hasn't painted yet
             brush.SetColor(&palette.surface.to_d2d());
@@ -672,10 +704,10 @@ impl UiRenderer {
                         let inv_fw = 1.0 / (fk.full_w.max(1) as f32);
                         let inv_fh = 1.0 / (fk.full_h.max(1) as f32);
                         let dest = mk_rect(
-                            sx + (fk.tile_x as f32) * inv_fw * p.w,
-                            sy + (fk.tile_y as f32) * inv_fh * p.h,
-                            sx + ((fk.tile_x as f32) + (fk.width as f32)) * inv_fw * p.w,
-                            sy + ((fk.tile_y as f32) + (fk.height as f32)) * inv_fh * p.h,
+                            sx + (fk.tile_x as f32) * inv_fw * disp_w,
+                            sy + (fk.tile_y as f32) * inv_fh * disp_h,
+                            sx + ((fk.tile_x as f32) + (fk.width as f32)) * inv_fw * disp_w,
+                            sy + ((fk.tile_y as f32) + (fk.height as f32)) * inv_fh * disp_h,
                         );
                         rt.DrawBitmap(
                             &fbmp,
@@ -692,11 +724,11 @@ impl UiRenderer {
             if !drew_zoom_preview {
                 let vis_l = sx.max(0.0);
                 let vis_t = sy.max(top_offset);
-                let vis_r = (sx + p.w).min(win_w);
-                let vis_b = (sy + p.h).min(win_h);
+                let vis_r = (sx + disp_w).min(win_w);
+                let vis_b = (sy + disp_h).min(win_h);
 
                 if vis_r > vis_l + 0.5 && vis_b > vis_t + 0.5 {
-                    let tile_w_step: u32 = if full_px_w <= 1280 { full_px_w } else { 512 };
+                    let tile_w_step: u32 = if full_px_w <= 1600 { full_px_w } else { 512 };
                     let tile_h_step: u32 = 256;
 
                     let vis_px_l = (((vis_l - sx) * eff_dpi_scale).floor().max(0.0) as u32)
@@ -716,6 +748,11 @@ impl UiRenderer {
                     let inv_fw = 1.0 / (full_px_w as f32);
                     let inv_fh = 1.0 / (full_px_h as f32);
                     let api = state.api.clone();
+                    let interp = if is_exact_native {
+                        D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR
+                    } else {
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR
+                    };
 
                     for row in row_start..=row_end {
                         let ty = row * tile_h_step;
@@ -759,6 +796,7 @@ impl UiRenderer {
                                         tw,
                                         th,
                                         rotation,
+                                        use_lcd_text,
                                         &mut self.scratch_bgra,
                                     )
                                     .is_ok()
@@ -786,17 +824,26 @@ impl UiRenderer {
                             };
 
                             if let Some(bitmap) = bmp {
-                                let dest = mk_rect(
-                                    sx + (tx as f32) * inv_fw * p.w,
-                                    sy + (ty as f32) * inv_fh * p.h,
-                                    sx + ((tx + tw) as f32) * inv_fw * p.w,
-                                    sy + ((ty + th) as f32) * inv_fh * p.h,
-                                );
+                                let dest = if is_exact_native {
+                                    mk_rect(
+                                        (px_sx + tx as f32) * inv_scale_dpi,
+                                        (px_sy + ty as f32) * inv_scale_dpi,
+                                        (px_sx + (tx + tw) as f32) * inv_scale_dpi,
+                                        (px_sy + (ty + th) as f32) * inv_scale_dpi,
+                                    )
+                                } else {
+                                    mk_rect(
+                                        sx + (tx as f32) * inv_fw * disp_w,
+                                        sy + (ty as f32) * inv_fh * disp_h,
+                                        sx + ((tx + tw) as f32) * inv_fw * disp_w,
+                                        sy + ((ty + th) as f32) * inv_fh * disp_h,
+                                    )
+                                };
                                 rt.DrawBitmap(
                                     &bitmap,
                                     Some(&dest),
                                     1.0,
-                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    interp,
                                     None,
                                 );
                             }
@@ -1858,6 +1905,7 @@ impl UiRenderer {
                         tw,
                         th,
                         rotation,
+                        false,
                         &mut self.scratch_bgra,
                     )
                     .is_ok()
@@ -2037,6 +2085,7 @@ impl UiRenderer {
                         tw,
                         th,
                         rot,
+                        false,
                         &mut self.scratch_bgra,
                     )
                     .is_ok()

@@ -86,25 +86,17 @@ const CF_UNICODETEXT_FMT: u32 = 13;
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GetCurrentProcess() -> *mut c_void;
-    fn SetProcessWorkingSetSize(
-        hprocess: *mut c_void,
-        dwminimumworkingsetsize: usize,
-        dwmaximumworkingsetsize: usize,
-    ) -> i32;
     fn GetProcessHeap() -> *mut c_void;
     fn HeapCompact(hheap: *mut c_void, dwflags: u32) -> usize;
 }
 
-fn trim_process_memory() {
+/// Compacts fragmented heap blocks without paging out active working-set RAM to disk
+/// (avoids the 0 MB working-set eviction that causes page-fault stutters on scroll).
+fn compact_process_heap() {
     unsafe {
         let heap = GetProcessHeap();
         if !heap.is_null() {
             HeapCompact(heap, 0);
-        }
-        let proc = GetCurrentProcess();
-        if !proc.is_null() {
-            SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
         }
     }
 }
@@ -2067,12 +2059,10 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 }
                 MEM_TRIM_TIMER_ID => {
                     let _ = KillTimer(Some(hwnd), MEM_TRIM_TIMER_ID);
-            let _ = KillTimer(Some(hwnd), ZOOM_SETTLE_TIMER_ID);
                     if !app.state.is_searching() && !app.state.zoom_settling {
-                        app.state.park_clean_docs();
                         app.ui.release_scratch_buffer();
                     }
-                    trim_process_memory();
+                    compact_process_heap();
                 }
                 _ => {}
             }
@@ -2223,6 +2213,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let vh = app.viewport_h();
             app.cancel_search();
             let _ = KillTimer(Some(hwnd), MEM_TRIM_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), ZOOM_SETTLE_TIMER_ID);
             app.state.flush_all_positions(vw, vh);
             app.stop_anim_timer();
             DefWindowProcW(hwnd, msg, wparam, lparam)
