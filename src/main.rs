@@ -1,0 +1,2288 @@
+#![windows_subsystem = "windows"]
+
+mod ocr;
+mod pdfium;
+mod registry;
+mod state;
+mod theme;
+mod ui;
+
+use std::ffi::{c_void, OsStr};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
+use std::ptr;
+use std::time::Instant;
+
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{
+    BOOL, ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, DeleteDC, EndPaint, GetDeviceCaps, GetMonitorInfoW, InvalidateRect,
+    MonitorFromWindow, ScreenToClient, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    DIB_RGB_COLORS, HDC, HORZRES, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY,
+    VERTRES,
+};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, PrintDlgW, OFN_EXPLORER, OFN_FILEMUSTEXIST,
+    OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW, PD_ALLPAGES, PD_NOSELECTION,
+    PD_RETURNDC, PRINTDLGW,
+};
+use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, UpdateWindow, CS_DBLCLKS,
+    CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HMENU, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDNO, IDYES, MB_ICONERROR,
+    MB_ICONQUESTION, MB_OK, MB_YESNOCANCEL, MSG, NCCALCSIZE_PARAMS, SWP_FRAMECHANGED,
+    SWP_NOOWNERZORDER, SWP_NOZORDER, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, WM_CHAR,
+    WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED, WM_DROPFILES, WM_ERASEBKGND, WM_KEYDOWN,
+    WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSELEAVE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP,
+    WS_THICKFRAME, WS_VISIBLE,
+};
+
+use crate::ocr::{spawn_ocr_job, WM_APP_OCR_DONE};
+use crate::pdfium::{unrotate_norm_point, NormRect, PdfiumApi};
+use crate::state::{
+    ActiveDragSelect, ActiveInkStroke, ActiveModal, AppState, FitMode, SidebarSide, TextSelection,
+    ToolMode, ViewMode,
+};
+use crate::theme::{ThemePalette, HIGHLIGHT_COLORS, PEN_COLORS};
+use crate::ui::{rect_contains, UiAction, UiRenderer, TITLEBAR_H, WIN_BTN_W};
+
+const WINDOW_CLASS: PCWSTR = w!("PDFNativeViewerWindowClass");
+const MUTEX_NAME: PCWSTR = w!("Local\\PDFNativeViewerSingleInstanceMutex");
+const COPYDATA_OPEN_FILE: usize = 0x5044_4631; // "PDF1"
+const ANIM_TIMER_ID: usize = 101;
+const CF_UNICODETEXT_FMT: u32 = 13;
+
+#[repr(C)]
+struct DocInfoW {
+    cb_size: i32,
+    lpsz_doc_name: *const u16,
+    lpsz_output: *const u16,
+    lpsz_datatype: *const u16,
+    fw_type: u32,
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn StartDocW(hdc: HDC, lpdi: *const DocInfoW) -> i32;
+    fn StartPage(hdc: HDC) -> i32;
+    fn EndPage(hdc: HDC) -> i32;
+    fn EndDoc(hdc: HDC) -> i32;
+}
+
+struct WindowApp {
+    hwnd: HWND,
+    state: AppState,
+    ui: UiRenderer,
+    dpi: f32,
+    phys_w: u32,
+    phys_h: u32,
+    anim_timer_active: bool,
+    tracking_mouse: bool,
+    saved_style: isize,
+    saved_rect: RECT,
+}
+
+impl WindowApp {
+    fn new(hwnd: HWND, state: AppState, ui: UiRenderer) -> Self {
+        let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96) as f32;
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(hwnd, &mut rc);
+        }
+        Self {
+            hwnd,
+            state,
+            ui,
+            dpi,
+            phys_w: (rc.right - rc.left).max(1) as u32,
+            phys_h: (rc.bottom - rc.top).max(1) as u32,
+            anim_timer_active: false,
+            tracking_mouse: false,
+            saved_style: 0,
+            saved_rect: RECT::default(),
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        (self.dpi / 96.0).max(1.0)
+    }
+
+    fn dip_w(&self) -> f32 {
+        (self.phys_w as f32) / self.scale()
+    }
+
+    fn dip_h(&self) -> f32 {
+        (self.phys_h as f32) / self.scale()
+    }
+
+    fn viewport_h(&self) -> f32 {
+        let top = if self.state.fullscreen { 0.0 } else { TITLEBAR_H };
+        (self.dip_h() - top).max(1.0)
+    }
+
+    fn to_dip(&self, lparam: LPARAM) -> (f32, f32) {
+        let px = (lparam.0 & 0xFFFF) as i16 as f32;
+        let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+        let s = self.scale();
+        (px / s, py / s)
+    }
+
+    fn request_redraw(&self) {
+        unsafe {
+            let _ = InvalidateRect(self.hwnd, None, false);
+        }
+    }
+
+    fn ensure_anim_timer(&mut self) {
+        if !self.anim_timer_active {
+            unsafe {
+                SetTimer(self.hwnd, ANIM_TIMER_ID, 16, None);
+            }
+            self.anim_timer_active = true;
+            self.state.last_frame_time = Instant::now();
+        }
+    }
+
+    fn stop_anim_timer(&mut self) {
+        if self.anim_timer_active {
+            unsafe {
+                let _ = KillTimer(self.hwnd, ANIM_TIMER_ID);
+            }
+            self.anim_timer_active = false;
+        }
+    }
+
+    fn apply_dwm_styling(&self) {
+        let palette = ThemePalette::for_preset(self.state.settings().theme);
+        unsafe {
+            // Subtle 1px frame extension gives native window drop shadow on Win 10 & Win 11
+            let margins = MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: 1,
+                cyBottomHeight: 0,
+            };
+            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+
+            let dark_val: BOOL = BOOL::from(palette.is_dark);
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark_val as *const _ as *const c_void,
+                std::mem::size_of::<BOOL>() as u32,
+            );
+
+            // Windows 11 native rounded corners & themed 1px border (safely ignored on Windows 10)
+            let corner_pref = if self.state.fullscreen {
+                DWMWCP_DONOTROUND
+            } else {
+                DWMWCP_ROUND
+            };
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                &corner_pref as *const _ as *const c_void,
+                std::mem::size_of_val(&corner_pref) as u32,
+            );
+
+            let border_color: u32 = palette.dwm_border_colorref;
+            let _ = DwmSetWindowAttribute(
+                self.hwnd,
+                DWMWA_BORDER_COLOR,
+                &border_color as *const _ as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+
+    fn open_path(&mut self, path: &Path) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        match self.state.open_file(path, vw, vh) {
+            Ok(()) => {
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+            Err(e) => {
+                self.state.set_toast(e);
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn open_file_dialog(&mut self) {
+        if let Some(path) = show_open_pdf_dialog(self.hwnd) {
+            self.open_path(&path);
+        }
+    }
+
+    fn save_active_doc(&mut self) -> bool {
+        let api = self.state.api.clone();
+        let res = if let Some(doc) = self.state.current_doc_mut() {
+            Some(doc.save_in_place(api))
+        } else {
+            None
+        };
+        match res {
+            Some(Ok(())) => {
+                self.state.set_toast("Saved annotations to PDF");
+                self.ensure_anim_timer();
+                self.request_redraw();
+                true
+            }
+            Some(Err(e)) => {
+                self.state.set_toast(e);
+                self.ensure_anim_timer();
+                self.request_redraw();
+                false
+            }
+            None => true,
+        }
+    }
+
+    /// Prompts to save if the document at `index` has unsaved embedded annotations.
+    /// Returns `true` if safe to proceed with closing, `false` if user clicked Cancel.
+    fn confirm_close_doc(&mut self, index: usize) -> bool {
+        let Some(doc) = self.state.docs.get(index) else {
+            return true;
+        };
+        if !doc.dirty {
+            return true;
+        }
+        let msg = format!(
+            "Save annotations to \"{}.pdf\" before closing?",
+            doc.title
+        );
+        let msg_w = to_wide_null(&msg);
+        let cap_w = to_wide_null("PDF");
+        let resp = unsafe {
+            MessageBoxW(
+                self.hwnd,
+                PCWSTR(msg_w.as_ptr()),
+                PCWSTR(cap_w.as_ptr()),
+                MB_YESNOCANCEL | MB_ICONQUESTION,
+            )
+        };
+        if resp == IDYES {
+            let api = self.state.api.clone();
+            if let Some(d) = self.state.docs.get_mut(index) {
+                match d.save_in_place(api) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        show_error_box(self.hwnd, &e);
+                        false
+                    }
+                }
+            } else {
+                true
+            }
+        } else {
+            resp == IDNO
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.state.fullscreen = !self.state.fullscreen;
+        unsafe {
+            if self.state.fullscreen {
+                self.saved_style = GetWindowLongPtrW(self.hwnd, GWL_STYLE);
+                let _ = GetWindowRect(self.hwnd, &mut self.saved_rect);
+
+                let mon = MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONEAREST);
+                let mut mi = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                    let r = mi.rcMonitor;
+                    SetWindowLongPtrW(self.hwnd, GWL_STYLE, (WS_POPUP.0 | WS_VISIBLE.0) as isize);
+                    let _ = SetWindowPos(
+                        self.hwnd,
+                        HWND::default(),
+                        r.left,
+                        r.top,
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                    );
+                }
+            } else {
+                let restore_style = if self.saved_style != 0 {
+                    self.saved_style
+                } else {
+                    (WS_OVERLAPPEDWINDOW.0 | WS_VISIBLE.0) as isize
+                };
+                SetWindowLongPtrW(self.hwnd, GWL_STYLE, restore_style);
+                let r = self.saved_rect;
+                let w = (r.right - r.left).max(640);
+                let h = (r.bottom - r.top).max(480);
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND::default(),
+                    r.left,
+                    r.top,
+                    w,
+                    h,
+                    SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
+        self.apply_dwm_styling();
+        self.request_redraw();
+    }
+
+    fn toggle_maximize(&mut self) {
+        if self.state.fullscreen {
+            self.toggle_fullscreen();
+            return;
+        }
+        unsafe {
+            if IsZoomed(self.hwnd).as_bool() {
+                let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(self.hwnd, SW_MAXIMIZE);
+            }
+        }
+    }
+
+    fn jump_to_page(&mut self, page_index: usize) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        if let Some(doc) = self.state.current_doc_mut() {
+            if doc.page_count() == 0 {
+                return;
+            }
+            let clamped = page_index.min(doc.page_count() - 1);
+            let y = doc.page_top_y(clamped, vw, vh);
+            doc.target_scroll_y = y;
+            doc.scroll_y = y;
+            doc.active_ocr = None;
+        }
+        self.state.pulse_sidebar_pill();
+        self.ensure_anim_timer();
+        self.request_redraw();
+    }
+
+    fn adjust_zoom(&mut self, factor: f32) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        let zoom_pct = if let Some(doc) = self.state.current_doc_mut() {
+            let cur_page = doc.current_page_index(vw, vh);
+            let cur_scale = doc.effective_scale(vw, vh, cur_page);
+            let cur_zoom = cur_scale / (96.0 / 72.0);
+            let new_zoom = (cur_zoom * factor).clamp(0.25, 6.0);
+            let old_top = doc.page_top_y(cur_page, vw, vh);
+            let offset_ratio = if doc.scroll_y > old_top {
+                (doc.scroll_y - old_top) / cur_scale.max(0.01)
+            } else {
+                0.0
+            };
+            doc.fit_mode = FitMode::Custom;
+            doc.zoom = new_zoom;
+            let new_scale = doc.effective_scale(vw, vh, cur_page);
+            let new_top = doc.page_top_y(cur_page, vw, vh);
+            let new_y = (new_top + offset_ratio * new_scale).max(0.0);
+            doc.scroll_y = new_y;
+            doc.target_scroll_y = new_y;
+            Some((new_zoom * 100.0).round() as u32)
+        } else {
+            None
+        };
+        if let Some(pct) = zoom_pct {
+            self.state.set_toast(format!("Zoom {}%", pct));
+            self.ensure_anim_timer();
+            self.request_redraw();
+        }
+    }
+
+    fn run_search(&mut self) {
+        let query = self.state.search_query.trim().to_string();
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        if let Some(doc) = self.state.current_doc_mut() {
+            doc.search_matches.clear();
+            doc.search_cursor = 0;
+            if query.is_empty() {
+                self.request_redraw();
+                return;
+            }
+            let count = doc.page_count();
+            let start_page = doc.current_page_index(vw, vh);
+            let mut found = Vec::new();
+
+            // Cap matches at 2000 so searching a common word in a 10,000-page PDF stays instant
+            for offset in 0..count {
+                let pi = (start_page + offset) % count;
+                let page_hits = doc.doc.search_page(pi, &query);
+                if !page_hits.is_empty() {
+                    found.extend(page_hits);
+                    if found.len() >= 2000 {
+                        break;
+                    }
+                }
+            }
+            doc.search_matches = found;
+            if let Some(first) = doc.search_matches.first().cloned() {
+                let y = doc.page_top_y(first.page_index, vw, vh);
+                doc.scroll_y = y;
+                doc.target_scroll_y = y;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn step_search(&mut self, delta: isize) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        if let Some(doc) = self.state.current_doc_mut() {
+            let n = doc.search_matches.len();
+            if n == 0 {
+                return;
+            }
+            let next = ((doc.search_cursor as isize + delta).rem_euclid(n as isize)) as usize;
+            doc.search_cursor = next;
+            let target_page = doc.search_matches[next].page_index;
+            let y = doc.page_top_y(target_page, vw, vh);
+            doc.target_scroll_y = y;
+            doc.scroll_y = y;
+        }
+        self.request_redraw();
+    }
+
+    /// Triggers fast on-demand Windows native OCR for `page_index` on a one-shot background thread.
+    fn trigger_ocr_on_page(
+        &mut self,
+        page_index: usize,
+        copy_rect: Option<(f32, f32, f32, f32)>,
+        copy_whole_page: bool,
+    ) {
+        if self.state.ocr_busy {
+            self.state.set_toast("OCR is already processing…");
+            self.ensure_anim_timer();
+            return;
+        }
+
+        // Fast path: reuse cached OCR result if we already ran OCR on this exact page
+        if let Some(doc) = self.state.current_doc_mut() {
+            if let Some(existing) = &doc.active_ocr {
+                if existing.page_index == page_index {
+                    let (text, rects) = if let Some((x0, y0, x1, y1)) = copy_rect {
+                        let t = existing.extract_text_in_rect(x0, y0, x1, y1);
+                        let rs: Vec<NormRect> = existing
+                            .words
+                            .iter()
+                            .filter(|w| w.intersects_norm_rect(x0, y0, x1, y1))
+                            .map(|w| NormRect {
+                                x0: w.x,
+                                y0: w.y,
+                                x1: w.right(),
+                                y1: w.bottom(),
+                            })
+                            .collect();
+                        (t, rs)
+                    } else {
+                        let rs: Vec<NormRect> = existing
+                            .words
+                            .iter()
+                            .map(|w| NormRect {
+                                x0: w.x,
+                                y0: w.y,
+                                x1: w.right(),
+                                y1: w.bottom(),
+                            })
+                            .collect();
+                        (existing.full_text.clone(), rs)
+                    };
+                    if !text.is_empty() {
+                        copy_text_to_clipboard(self.hwnd, &text);
+                        doc.selection = Some(TextSelection {
+                            page_index,
+                            rects,
+                            text,
+                            from_ocr: true,
+                        });
+                        self.state.set_toast("OCR text copied to clipboard");
+                    } else {
+                        self.state.set_toast("No text detected in selected area");
+                    }
+                    self.ensure_anim_timer();
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+
+        // Render clean ~200 DPI uninverted page image for maximum OCR accuracy
+        let render_job = if let Some(doc) = self.state.current_doc_mut() {
+            let (pw, ph) = doc.ensure_page_size(page_index);
+            let scale = (200.0 / 72.0).min(2400.0 / pw.max(ph).max(1.0));
+            let w = (pw * scale).round().max(64.0) as u32;
+            let h = (ph * scale).round().max(64.0) as u32;
+            let rot = doc.rotation;
+            let doc_id = doc.id;
+            doc.doc
+                .render_page_bgra(page_index, w, h, rot, false)
+                .map(|bgra| (doc_id, bgra, w, h))
+        } else {
+            return;
+        };
+
+        match render_job {
+            Ok((doc_id, bgra, w, h)) => {
+                self.state.ocr_rx = Some(spawn_ocr_job(
+                    self.hwnd,
+                    doc_id,
+                    page_index,
+                    bgra,
+                    w,
+                    h,
+                    copy_rect,
+                    copy_whole_page,
+                ));
+                self.state.ocr_busy = true;
+                self.state.set_toast("Recognizing text (Windows OCR)…");
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+            Err(e) => {
+                self.state.set_toast(e);
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn handle_ocr_done(&mut self) {
+        let Some(rx) = self.state.ocr_rx.take() else {
+            return;
+        };
+        self.state.ocr_busy = false;
+        let Ok(out) = rx.try_recv() else {
+            return;
+        };
+
+        match out.result {
+            Ok(page_res) => {
+                let mut copied = false;
+                if let Some(doc) = self.state.docs.iter_mut().find(|d| d.id == out.doc_id) {
+                    let (text, rects) = if let Some((x0, y0, x1, y1)) = out.copy_rect {
+                        let t = page_res.extract_text_in_rect(x0, y0, x1, y1);
+                        let rs: Vec<NormRect> = page_res
+                            .words
+                            .iter()
+                            .filter(|w| w.intersects_norm_rect(x0, y0, x1, y1))
+                            .map(|w| NormRect {
+                                x0: w.x,
+                                y0: w.y,
+                                x1: w.right(),
+                                y1: w.bottom(),
+                            })
+                            .collect();
+                        (t, rs)
+                    } else if out.copy_whole_page {
+                        let rs: Vec<NormRect> = page_res
+                            .words
+                            .iter()
+                            .map(|w| NormRect {
+                                x0: w.x,
+                                y0: w.y,
+                                x1: w.right(),
+                                y1: w.bottom(),
+                            })
+                            .collect();
+                        (page_res.full_text.clone(), rs)
+                    } else {
+                        (String::new(), Vec::new())
+                    };
+
+                    if !text.is_empty() {
+                        copy_text_to_clipboard(self.hwnd, &text);
+                        copied = true;
+                        doc.selection = Some(TextSelection {
+                            page_index: out.page_index,
+                            rects,
+                            text,
+                            from_ocr: true,
+                        });
+                    }
+                    doc.active_ocr = Some(page_res);
+                }
+                if copied {
+                    self.state.set_toast("OCR text copied with formatting");
+                } else {
+                    self.state.set_toast("OCR complete — no text found in selection");
+                }
+            }
+            Err(e) => {
+                self.state.set_toast(e);
+            }
+        }
+        self.ensure_anim_timer();
+        self.request_redraw();
+    }
+
+    fn execute_action(&mut self, action: UiAction) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+
+        match action {
+            UiAction::WinMinimize => unsafe {
+                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+            },
+            UiAction::WinMaximize => self.toggle_maximize(),
+            UiAction::WinClose => unsafe {
+                SendMessageW(self.hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            UiAction::OpenFile => self.open_file_dialog(),
+            UiAction::SaveFile => {
+                self.save_active_doc();
+            }
+            UiAction::ToggleSidebar => {
+                self.state.sidebar_expanded = !self.state.sidebar_expanded;
+                if !self.state.sidebar_expanded {
+                    self.state.pulse_sidebar_pill();
+                }
+                self.ensure_anim_timer();
+            }
+            UiAction::ToggleThumbs => {
+                self.state.thumbs_open = !self.state.thumbs_open;
+                if self.state.thumbs_open {
+                    if let Some(doc) = self.state.current_doc() {
+                        let cur = doc.current_page_index(vw, vh);
+                        self.state.thumbs_scroll_y =
+                            ((cur as f32) * ui::THUMB_ITEM_H - vh * 0.35).max(0.0);
+                    }
+                }
+                self.ensure_anim_timer();
+            }
+            UiAction::SetTool(tool) => {
+                self.state.tool = tool;
+                if tool == ToolMode::OcrSelect {
+                    self.state.set_toast("Drag to OCR region, or click page to OCR full page");
+                    self.ensure_anim_timer();
+                }
+            }
+            UiAction::SelectHighlightColor(idx) => {
+                self.state.settings_mut().highlight_color_idx = idx;
+                self.state.persisted.save();
+            }
+            UiAction::SelectPenColor(idx) => {
+                self.state.settings_mut().pen_color_idx = idx;
+                self.state.persisted.save();
+            }
+            UiAction::ZoomIn => self.adjust_zoom(1.18),
+            UiAction::ZoomOut => self.adjust_zoom(1.0 / 1.18),
+            UiAction::CycleFitMode => {
+                if let Some(doc) = self.state.current_doc_mut() {
+                    let next = match doc.fit_mode {
+                        FitMode::FitWidth => FitMode::FitPage,
+                        FitMode::FitPage => FitMode::FitScreen,
+                        FitMode::FitScreen | FitMode::Custom => FitMode::FitWidth,
+                    };
+                    doc.fit_mode = next;
+                    doc.scroll_x = 0.0;
+                    let label = match next {
+                        FitMode::FitWidth => "Fit to Width",
+                        FitMode::FitPage => "Fit to Page",
+                        FitMode::FitScreen => "Fit to Screen",
+                        FitMode::Custom => "Custom Zoom",
+                    };
+                    self.state.set_toast(label);
+                    self.ensure_anim_timer();
+                }
+            }
+            UiAction::OpenPageJump => {
+                if let Some(doc) = self.state.current_doc() {
+                    let cur = doc.current_page_index(vw, vh) + 1;
+                    self.state.page_jump_buf = cur.to_string();
+                    self.state.modal = ActiveModal::PageJump;
+                }
+            }
+            UiAction::ToggleViewMode => {
+                if let Some(doc) = self.state.current_doc_mut() {
+                    let cur_page = doc.current_page_index(vw, vh);
+                    doc.view_mode = match doc.view_mode {
+                        ViewMode::SinglePage => ViewMode::TwoPage,
+                        ViewMode::TwoPage => ViewMode::SinglePage,
+                    };
+                    let y = doc.page_top_y(cur_page, vw, vh);
+                    doc.scroll_y = y;
+                    doc.target_scroll_y = y;
+                    let msg = if doc.view_mode == ViewMode::TwoPage {
+                        "Two-Page View"
+                    } else {
+                        "Single-Page View"
+                    };
+                    self.state.set_toast(msg);
+                    self.ensure_anim_timer();
+                }
+            }
+            UiAction::RotatePage => {
+                if let Some(doc) = self.state.current_doc_mut() {
+                    doc.rotation = (doc.rotation + 1) % 4;
+                    doc.switcher_thumb = None;
+                    doc.active_ocr = None;
+                }
+                self.state.page_cache.clear();
+                self.state.thumb_cache.clear();
+            }
+            UiAction::ToggleSearch => {
+                self.state.search_open = !self.state.search_open;
+                self.state.search_focused = self.state.search_open;
+                if !self.state.search_open {
+                    if let Some(doc) = self.state.current_doc_mut() {
+                        doc.search_matches.clear();
+                    }
+                }
+            }
+            UiAction::OpenPrintModal => {
+                if !self.state.docs.is_empty() {
+                    self.state.print_range_buf.clear();
+                    self.state.modal = ActiveModal::PrintExtract;
+                }
+            }
+            UiAction::ToggleFullscreen => self.toggle_fullscreen(),
+            UiAction::OpenSettings => {
+                self.state.modal = if self.state.modal == ActiveModal::Settings {
+                    ActiveModal::None
+                } else {
+                    ActiveModal::Settings
+                };
+            }
+            UiAction::JumpToPage(pi) => self.jump_to_page(pi),
+            UiAction::SwitchDoc(idx) => {
+                self.state.switch_to_doc(idx, vw, vh);
+                self.state.island_hover_panel = false;
+                self.state.island_hover_title = false;
+                self.state.island_ctrl_held = false;
+                self.ensure_anim_timer();
+            }
+            UiAction::CloseDoc(idx) => {
+                if self.confirm_close_doc(idx) {
+                    self.state.close_doc(idx, vw, vh);
+                    self.ensure_anim_timer();
+                }
+            }
+            UiAction::SearchPrev => self.step_search(-1),
+            UiAction::SearchNext => self.step_search(1),
+            UiAction::CloseSearch => {
+                self.state.search_open = false;
+                self.state.search_focused = false;
+                if let Some(doc) = self.state.current_doc_mut() {
+                    doc.search_matches.clear();
+                }
+            }
+            UiAction::CloseModal => {
+                self.state.modal = ActiveModal::None;
+            }
+            UiAction::SetTheme(preset) => {
+                self.state.settings_mut().theme = preset;
+                self.state.persisted.save();
+                self.state.page_cache.clear();
+                self.state.thumb_cache.clear();
+                for d in &mut self.state.docs {
+                    d.switcher_thumb = None;
+                }
+                self.apply_dwm_styling();
+            }
+            UiAction::SetPdfColorMode(mode) => {
+                self.state.settings_mut().pdf_color_mode = mode;
+                self.state.persisted.save();
+                self.state.page_cache.clear();
+                self.state.thumb_cache.clear();
+                for d in &mut self.state.docs {
+                    d.switcher_thumb = None;
+                }
+            }
+            UiAction::SetSidebarSide(side) => {
+                self.state.settings_mut().sidebar_side = side;
+                self.state.persisted.save();
+            }
+            UiAction::ToggleAutoHide => {
+                let next = !self.state.settings().sidebar_auto_hide;
+                self.state.settings_mut().sidebar_auto_hide = next;
+                self.state.persisted.save();
+                if !next {
+                    self.state.sidebar_expanded = true;
+                }
+                self.ensure_anim_timer();
+            }
+            UiAction::ToggleSmoothScroll => {
+                let next = !self.state.settings().smooth_scroll;
+                self.state.settings_mut().smooth_scroll = next;
+                self.state.persisted.save();
+            }
+            UiAction::RegisterDefaultApp => match registry::open_default_apps_settings(self.hwnd) {
+                Ok(()) => {
+                    self.state
+                        .set_toast("Registered .pdf icon — pick PDF in Default Apps");
+                    self.ensure_anim_timer();
+                }
+                Err(e) => {
+                    self.state.set_toast(e);
+                    self.ensure_anim_timer();
+                }
+            },
+            UiAction::UnregisterDefaultApp => match registry::unregister_pdf_association() {
+                Ok(()) => {
+                    self.state.set_toast("Unregistered .pdf file association");
+                    self.ensure_anim_timer();
+                }
+                Err(e) => {
+                    self.state.set_toast(e);
+                    self.ensure_anim_timer();
+                }
+            },
+            UiAction::PrintRangeAll => {
+                self.state.print_range_buf.clear();
+            }
+            UiAction::PrintRangeCurrent => {
+                if let Some(doc) = self.state.current_doc() {
+                    let cur = doc.current_page_index(vw, vh) + 1;
+                    self.state.print_range_buf = cur.to_string();
+                }
+            }
+            UiAction::ExtractRangeToPdf => {
+                self.extract_range_to_new_pdf();
+            }
+            UiAction::PrintToPhysicalPrinter => {
+                self.print_to_windows_printer();
+            }
+            UiAction::ConfirmPageJump => {
+                if let Ok(num) = self.state.page_jump_buf.trim().parse::<usize>() {
+                    if num >= 1 {
+                        self.jump_to_page(num - 1);
+                    }
+                }
+                self.state.modal = ActiveModal::None;
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn extract_range_to_new_pdf(&mut self) {
+        let Some(doc) = self.state.current_doc() else {
+            return;
+        };
+        let default_name = format!("{}-extract.pdf", doc.title);
+        let Some(dest) = show_save_pdf_dialog(self.hwnd, &default_name) else {
+            return;
+        };
+        let range = self.state.print_range_buf.clone();
+        let res = doc.doc.extract_pages_to_pdf(&range, &dest);
+        match res {
+            Ok(()) => {
+                self.state.modal = ActiveModal::None;
+                self.state.set_toast(format!(
+                    "Saved {}",
+                    dest.file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "new PDF".to_string())
+                ));
+                self.ensure_anim_timer();
+            }
+            Err(e) => {
+                self.state.set_toast(e);
+                self.ensure_anim_timer();
+            }
+        }
+    }
+
+    fn print_to_windows_printer(&mut self) {
+        let Some(doc) = self.state.current_doc() else {
+            return;
+        };
+        let page_count = doc.page_count();
+        if page_count == 0 {
+            return;
+        }
+        let pages = parse_page_range_indices(&self.state.print_range_buf, page_count);
+        if pages.is_empty() {
+            self.state.set_toast("Invalid page range for printing");
+            self.ensure_anim_timer();
+            return;
+        }
+
+        unsafe {
+            let mut pd: PRINTDLGW = std::mem::zeroed();
+            pd.lStructSize = std::mem::size_of::<PRINTDLGW>() as u32;
+            pd.hwndOwner = self.hwnd;
+            pd.Flags = PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION;
+            pd.nFromPage = 1;
+            pd.nToPage = pages.len().min(u16::MAX as usize) as u16;
+            pd.nMinPage = 1;
+            pd.nMaxPage = page_count.min(u16::MAX as usize) as u16;
+
+            if !PrintDlgW(&mut pd).as_bool() || pd.hDC.is_invalid() {
+                return;
+            }
+
+            let hdc = pd.hDC;
+            let doc_name_w = to_wide_null(&doc.title);
+            let di = DocInfoW {
+                cb_size: std::mem::size_of::<DocInfoW>() as i32,
+                lpsz_doc_name: doc_name_w.as_ptr(),
+                lpsz_output: ptr::null(),
+                lpsz_datatype: ptr::null(),
+                fw_type: 0,
+            };
+
+            let mut printed = 0usize;
+            if StartDocW(hdc, &di) > 0 {
+                let dev_w = GetDeviceCaps(hdc, HORZRES).max(1);
+                let dev_h = GetDeviceCaps(hdc, VERTRES).max(1);
+                // Cap rasterization around 2400px longest side to keep print memory light & crisp
+                let max_raster = 2400.0f32;
+                let rot = doc.rotation;
+
+                for &pi in &pages {
+                    if StartPage(hdc) <= 0 {
+                        break;
+                    }
+                    let (pw, ph) = doc.rotated_pts(pi);
+                    let r_scale = (max_raster / pw.max(ph).max(1.0)).min(300.0 / 72.0);
+                    let rw = (pw * r_scale).round().max(64.0) as u32;
+                    let rh = (ph * r_scale).round().max(64.0) as u32;
+
+                    if let Ok(bgra) = doc.doc.render_page_bgra(pi, rw, rh, rot, true) {
+                        let fit = (dev_w as f32 / rw as f32).min(dev_h as f32 / rh as f32);
+                        let dw = (rw as f32 * fit).round() as i32;
+                        let dh = (rh as f32 * fit).round() as i32;
+                        let dx = (dev_w - dw) / 2;
+                        let dy = (dev_h - dh) / 2;
+
+                        let bmi = BITMAPINFO {
+                            bmiHeader: BITMAPINFOHEADER {
+                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                                biWidth: rw as i32,
+                                biHeight: -(rh as i32), // Top-down DIB
+                                biPlanes: 1,
+                                biBitCount: 32,
+                                biCompression: BI_RGB.0,
+                                ..Default::default()
+                            },
+                            ..Default::default()
+                        };
+
+                        StretchDIBits(
+                            hdc,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
+                            0,
+                            0,
+                            rw as i32,
+                            rh as i32,
+                            Some(bgra.as_ptr() as *const c_void),
+                            &bmi,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                        printed += 1;
+                    }
+                    EndPage(hdc);
+                }
+                EndDoc(hdc);
+            }
+            let _ = DeleteDC(hdc);
+
+            self.state.modal = ActiveModal::None;
+            self.state
+                .set_toast(format!("Sent {} page(s) to printer", printed));
+            self.ensure_anim_timer();
+        }
+    }
+
+    fn handle_mouse_move(&mut self, x: f32, y: f32) {
+        self.state.cursor_x = x;
+        self.state.cursor_y = y;
+
+        // Track WM_MOUSELEAVE so auto-hide & Dynamic Island cleanly close when cursor leaves window
+        if !self.tracking_mouse {
+            let mut tme = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: self.hwnd,
+                dwHoverTime: 0,
+            };
+            unsafe {
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    self.tracking_mouse = true;
+                }
+            }
+        }
+
+        // 25% edge zone auto-hide detection for floating sidebar
+        let win_w = self.dip_w().max(1.0);
+        let in_edge = match self.state.settings().sidebar_side {
+            SidebarSide::Left => x <= win_w * 0.25,
+            SidebarSide::Right => x >= win_w * 0.75,
+        };
+        if in_edge != self.state.mouse_in_edge_zone {
+            self.state.mouse_in_edge_zone = in_edge;
+            self.ensure_anim_timer();
+        }
+
+        // Dynamic Island hover tracking (strictly inactive when 0 or 1 PDF open)
+        if self.state.docs.len() > 1 && !self.state.fullscreen && self.state.modal == ActiveModal::None {
+            let over_title = rect_contains(self.ui.layout.title_hit_rect, x, y);
+            // Generous bridge zone between centered title and island panel so cursor travels smoothly
+            let bridge = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                left: self.ui.layout.island_panel_rect.left.min(self.ui.layout.title_hit_rect.left),
+                top: TITLEBAR_H - 8.0,
+                right: self.ui.layout.island_panel_rect.right.max(self.ui.layout.title_hit_rect.right),
+                bottom: self.ui.layout.island_panel_rect.bottom + 8.0,
+            };
+            let over_panel = self.state.island_anim > 0.05 && rect_contains(bridge, x, y);
+            if over_title != self.state.island_hover_title
+                || over_panel != self.state.island_hover_panel
+            {
+                self.state.island_hover_title = over_title;
+                self.state.island_hover_panel = over_panel;
+                self.ensure_anim_timer();
+            }
+        }
+
+        // Active hand pan (Space+Drag or Middle-Drag)
+        if self.state.is_panning {
+            let dx = x - self.state.pan_last_x;
+            let dy = y - self.state.pan_last_y;
+            self.state.pan_last_x = x;
+            self.state.pan_last_y = y;
+            if let Some(doc) = self.state.current_doc_mut() {
+                doc.scroll_x = (doc.scroll_x - dx).max(0.0);
+                doc.scroll_y = (doc.scroll_y - dy).max(0.0);
+                doc.target_scroll_y = doc.scroll_y;
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Active freehand ink / highlighter stroke
+        if self.state.active_stroke.is_some() {
+            if let Some((pi, sx, sy)) = self.ui.layout.hit_test_page(&self.state, x, y) {
+                let rot = self.state.current_doc().map(|d| d.rotation).unwrap_or(0);
+                let (ux, uy) = unrotate_norm_point(sx, sy, rot);
+                if let Some(stroke) = &mut self.state.active_stroke {
+                    if stroke.page_index == pi {
+                        let push = stroke
+                            .points
+                            .last()
+                            .map(|&(lx, ly)| (lx - ux).hypot(ly - uy) > 0.0025)
+                            .unwrap_or(true);
+                        if push {
+                            stroke.points.push((ux, uy));
+                        }
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Active eraser drag
+        if self.state.erasing_drag {
+            self.try_erase_at(x, y);
+            return;
+        }
+
+        // Active text selection / text highlight / OCR box drag
+        if let Some(mut drag) = self.state.active_drag_select {
+            if let Some((pi, sx, sy)) = self.ui.layout.hit_test_page(&self.state, x, y) {
+                if pi == drag.page_index {
+                    drag.cur_nx = sx;
+                    drag.cur_ny = sy;
+                    self.state.active_drag_select = Some(drag);
+
+                    if matches!(self.state.tool, ToolMode::TextSelect | ToolMode::TextHighlight) {
+                        if let Some(doc) = self.state.current_doc_mut() {
+                            let rot = doc.rotation;
+                            let (u0x, u0y) = unrotate_norm_point(drag.start_nx, drag.start_ny, rot);
+                            let (u1x, u1y) = unrotate_norm_point(drag.cur_nx, drag.cur_ny, rot);
+                            let (text, rects) = doc.doc.select_text_between(pi, u0x, u0y, u1x, u1y);
+                            if !rects.is_empty() {
+                                doc.selection = Some(TextSelection {
+                                    page_index: pi,
+                                    rects,
+                                    text,
+                                    from_ocr: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        self.request_redraw();
+    }
+
+    fn try_erase_at(&mut self, x: f32, y: f32) {
+        let Some((pi, sx, sy)) = self.ui.layout.hit_test_page(&self.state, x, y) else {
+            return;
+        };
+        let mut erased_doc_id = None;
+        if let Some(doc) = self.state.current_doc_mut() {
+            let (ux, uy) = unrotate_norm_point(sx, sy, doc.rotation);
+            if doc.doc.erase_annotation_at(pi, ux, uy, 10.0) {
+                doc.dirty = true;
+                doc.annot_revision += 1;
+                doc.switcher_thumb = None;
+                erased_doc_id = Some(doc.id);
+            }
+        }
+        if let Some(doc_id) = erased_doc_id {
+            self.state.page_cache.invalidate_page(doc_id, pi);
+            self.state.thumb_cache.invalidate_page(doc_id, pi);
+            self.request_redraw();
+        }
+    }
+
+    fn handle_lbutton_down(&mut self, x: f32, y: f32) {
+        self.state.cursor_x = x;
+        self.state.cursor_y = y;
+
+        // 1. Check modal hit regions first
+        if self.state.modal != ActiveModal::None {
+            if rect_contains(self.ui.layout.modal_rect, x, y) {
+                if let Some(act) = self.ui.layout.hit_test_action(x, y) {
+                    if act != UiAction::CloseModal || !rect_contains(self.ui.layout.modal_rect, x, y) {
+                        self.execute_action(act);
+                    } else if act == UiAction::CloseModal {
+                        // Clicking the explicit modal close (×) button still closes
+                        self.execute_action(act);
+                    }
+                }
+            } else {
+                self.state.modal = ActiveModal::None;
+                self.request_redraw();
+            }
+            return;
+        }
+
+        // 2. Check UI chrome buttons (sidebar, thumbnails, Dynamic Island, titlebar, search)
+        if let Some(act) = self.ui.layout.hit_test_action(x, y) {
+            self.execute_action(act);
+            return;
+        }
+        if self.ui.layout.is_over_chrome(&self.state, x, y) {
+            return;
+        }
+
+        // Unfocus search bar when clicking canvas
+        self.state.search_focused = false;
+
+        // 3. Space + left drag = hand pan
+        if self.state.space_held {
+            self.state.is_panning = true;
+            self.state.pan_last_x = x;
+            self.state.pan_last_y = y;
+            unsafe {
+                SetCapture(self.hwnd);
+            }
+            return;
+        }
+
+        // 4. Page canvas interactions
+        let Some((pi, sx, sy)) = self.ui.layout.hit_test_page(&self.state, x, y) else {
+            if let Some(doc) = self.state.current_doc_mut() {
+                doc.selection = None;
+            }
+            self.request_redraw();
+            return;
+        };
+
+        match self.state.tool {
+            ToolMode::TextSelect | ToolMode::TextHighlight | ToolMode::OcrSelect => {
+                if let Some(doc) = self.state.current_doc_mut() {
+                    doc.selection = None;
+                }
+                self.state.active_drag_select = Some(ActiveDragSelect {
+                    page_index: pi,
+                    start_nx: sx,
+                    start_ny: sy,
+                    cur_nx: sx,
+                    cur_ny: sy,
+                });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            ToolMode::FreehandHighlight | ToolMode::Pen => {
+                let rot = self.state.current_doc().map(|d| d.rotation).unwrap_or(0);
+                let (ux, uy) = unrotate_norm_point(sx, sy, rot);
+                self.state.active_stroke = Some(ActiveInkStroke {
+                    page_index: pi,
+                    points: vec![(ux, uy)],
+                    is_highlighter: self.state.tool == ToolMode::FreehandHighlight,
+                });
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+            ToolMode::Eraser => {
+                self.state.erasing_drag = true;
+                self.try_erase_at(x, y);
+                unsafe {
+                    SetCapture(self.hwnd);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn handle_lbutton_up(&mut self) {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+        if self.state.is_panning {
+            self.state.is_panning = false;
+            return;
+        }
+        if self.state.erasing_drag {
+            self.state.erasing_drag = false;
+            return;
+        }
+
+        // Finalize freehand Pen or Freehand Highlight ink annotation
+        if let Some(stroke) = self.state.active_stroke.take() {
+            if stroke.points.len() >= 2 {
+                let (hex, alpha, width_pts) = if stroke.is_highlighter {
+                    let idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                    (
+                        HIGHLIGHT_COLORS[idx].1,
+                        95u8,
+                        self.state.settings().freehand_highlight_width_pts,
+                    )
+                } else {
+                    let idx = self.state.settings().pen_color_idx % PEN_COLORS.len();
+                    (PEN_COLORS[idx].1, 235u8, self.state.settings().pen_width_pts)
+                };
+                let mut changed = None;
+                if let Some(doc) = self.state.current_doc_mut() {
+                    if doc
+                        .doc
+                        .add_ink_annotation(stroke.page_index, &stroke.points, hex, alpha, width_pts)
+                        .is_ok()
+                    {
+                        doc.dirty = true;
+                        doc.annot_revision += 1;
+                        doc.switcher_thumb = None;
+                        changed = Some((doc.id, stroke.page_index));
+                    }
+                }
+                if let Some((doc_id, pi)) = changed {
+                    self.state.page_cache.invalidate_page(doc_id, pi);
+                    self.state.thumb_cache.invalidate_page(doc_id, pi);
+                }
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Finalize text selection, text highlight, or on-demand OCR
+        if let Some(drag) = self.state.active_drag_select.take() {
+            let dist = (drag.cur_nx - drag.start_nx).hypot(drag.cur_ny - drag.start_ny);
+            match self.state.tool {
+                ToolMode::TextSelect => {
+                    // Seamless scanned-page OCR fallback: if user dragged on a page with no embedded text,
+                    // trigger instant on-demand Windows OCR on the dragged region!
+                    let needs_ocr = if dist > 0.015 {
+                        self.state
+                            .current_doc()
+                            .map(|d| !d.doc.page_has_embedded_text(drag.page_index))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if needs_ocr {
+                        self.trigger_ocr_on_page(
+                            drag.page_index,
+                            Some((drag.start_nx, drag.start_ny, drag.cur_nx, drag.cur_ny)),
+                            false,
+                        );
+                    }
+                }
+                ToolMode::TextHighlight => {
+                    let hl_idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                    let hex = HIGHLIGHT_COLORS[hl_idx].1;
+                    let mut changed = None;
+                    if let Some(doc) = self.state.current_doc_mut() {
+                        if let Some(sel) = doc.selection.take() {
+                            if !sel.rects.is_empty()
+                                && doc
+                                    .doc
+                                    .add_highlight_annotation(sel.page_index, &sel.rects, hex, 115)
+                                    .is_ok()
+                            {
+                                doc.dirty = true;
+                                doc.annot_revision += 1;
+                                doc.switcher_thumb = None;
+                                changed = Some((doc.id, sel.page_index));
+                            }
+                        }
+                    }
+                    if let Some((doc_id, pi)) = changed {
+                        self.state.page_cache.invalidate_page(doc_id, pi);
+                        self.state.thumb_cache.invalidate_page(doc_id, pi);
+                    }
+                }
+                ToolMode::OcrSelect => {
+                    if dist > 0.015 {
+                        self.trigger_ocr_on_page(
+                            drag.page_index,
+                            Some((drag.start_nx, drag.start_ny, drag.cur_nx, drag.cur_ny)),
+                            false,
+                        );
+                    } else {
+                        self.trigger_ocr_on_page(drag.page_index, None, true);
+                    }
+                }
+                _ => {}
+            }
+            self.request_redraw();
+        }
+    }
+
+    fn handle_mouse_wheel(&mut self, delta: i16, ctrl: bool, shift: bool) {
+        let steps = (delta as f32) / 120.0;
+
+        // Scroll thumbnail drawer independently when cursor is over it
+        if self.state.thumbs_open
+            && rect_contains(
+                self.ui.layout.thumb_drawer_rect,
+                self.state.cursor_x,
+                self.state.cursor_y,
+            )
+        {
+            self.state.thumbs_scroll_y = (self.state.thumbs_scroll_y - steps * 140.0).max(0.0);
+            self.request_redraw();
+            return;
+        }
+
+        if self.state.modal != ActiveModal::None || self.state.docs.is_empty() {
+            return;
+        }
+
+        if ctrl {
+            self.adjust_zoom(if steps > 0.0 { 1.12 } else { 1.0 / 1.12 });
+            return;
+        }
+
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        let smooth = self.state.settings().smooth_scroll;
+        if let Some(doc) = self.state.current_doc_mut() {
+            if shift {
+                let max_x = (self.ui.layout.total_doc_w - vw).max(0.0);
+                doc.scroll_x = (doc.scroll_x - steps * 96.0).clamp(0.0, max_x);
+            } else {
+                let max_y = (self.ui.layout.total_doc_h - vh).max(0.0);
+                doc.target_scroll_y = (doc.target_scroll_y - steps * 115.0).clamp(0.0, max_y);
+                if !smooth {
+                    doc.scroll_y = doc.target_scroll_y;
+                }
+            }
+        }
+        if smooth {
+            self.ensure_anim_timer();
+        }
+        self.request_redraw();
+    }
+
+    fn handle_key_down(&mut self, vk: u16) {
+        let ctrl = is_vk_down(VK_CONTROL.0);
+        let shift = is_vk_down(VK_SHIFT.0);
+
+        if vk == VK_SPACE.0 {
+            self.state.space_held = true;
+        }
+
+        // Escape cancels modal, search, fullscreen, or tool
+        if vk == VK_ESCAPE.0 {
+            if self.state.modal != ActiveModal::None {
+                self.state.modal = ActiveModal::None;
+            } else if self.state.search_open {
+                self.execute_action(UiAction::CloseSearch);
+            } else if self.state.island_ctrl_held {
+                self.state.island_ctrl_held = false;
+                self.ensure_anim_timer();
+            } else if self.state.fullscreen {
+                self.toggle_fullscreen();
+            } else if self.state.tool != ToolMode::TextSelect {
+                self.state.tool = ToolMode::TextSelect;
+            }
+            self.request_redraw();
+            return;
+        }
+
+        // Dynamic Island Ctrl+Tab / Ctrl+Shift+Tab switcher (strictly only when 2+ PDFs open)
+        if ctrl && vk == VK_TAB.0 && self.state.docs.len() > 1 {
+            let n = self.state.docs.len();
+            if !self.state.island_ctrl_held {
+                self.state.island_ctrl_held = true;
+                self.state.island_selected = self.state.active_doc;
+            }
+            self.state.island_selected = if shift {
+                (self.state.island_selected + n - 1) % n
+            } else {
+                (self.state.island_selected + 1) % n
+            };
+            self.ensure_anim_timer();
+            self.request_redraw();
+            return;
+        }
+
+        // Modal text input controls (Backspace / Enter)
+        match self.state.modal {
+            ActiveModal::PageJump => {
+                if vk == VK_BACK.0 {
+                    self.state.page_jump_buf.pop();
+                    self.request_redraw();
+                } else if vk == VK_RETURN.0 {
+                    self.execute_action(UiAction::ConfirmPageJump);
+                }
+                return;
+            }
+            ActiveModal::PrintExtract => {
+                if vk == VK_BACK.0 {
+                    self.state.print_range_buf.pop();
+                    self.request_redraw();
+                } else if vk == VK_RETURN.0 {
+                    self.execute_action(UiAction::ExtractRangeToPdf);
+                }
+                return;
+            }
+            ActiveModal::Settings => return,
+            ActiveModal::None => {}
+        }
+
+        // Search input editing
+        if self.state.search_open && self.state.search_focused {
+            if vk == VK_BACK.0 {
+                self.state.search_query.pop();
+                self.run_search();
+                return;
+            } else if vk == VK_RETURN.0 {
+                self.step_search(if shift { -1 } else { 1 });
+                return;
+            }
+        }
+
+        // Global shortcuts
+        if vk == VK_F11.0 {
+            self.toggle_fullscreen();
+            return;
+        }
+        if ctrl {
+            match vk {
+                0x4F => self.open_file_dialog(),                               // Ctrl+O
+                0x53 => {
+                    self.save_active_doc();                                    // Ctrl+S
+                }
+                0x46 => {
+                    self.state.search_open = true;                             // Ctrl+F
+                    self.state.search_focused = true;
+                    self.request_redraw();
+                }
+                0x47 => self.execute_action(UiAction::OpenPageJump),           // Ctrl+G
+                0x50 => self.execute_action(UiAction::OpenPrintModal),         // Ctrl+P
+                0x57 => {                                                      // Ctrl+W
+                    if !self.state.docs.is_empty() {
+                        let idx = self.state.active_doc;
+                        self.execute_action(UiAction::CloseDoc(idx));
+                    }
+                }
+                0x43 => {                                                      // Ctrl+C
+                    if let Some(doc) = self.state.current_doc() {
+                        if let Some(sel) = &doc.selection {
+                            if !sel.text.is_empty() {
+                                copy_text_to_clipboard(self.hwnd, &sel.text);
+                                self.state.set_toast("Copied text to clipboard");
+                                self.ensure_anim_timer();
+                                self.request_redraw();
+                            }
+                        }
+                    }
+                }
+                v if v == VK_OEM_PLUS.0 => self.adjust_zoom(1.18),
+                v if v == VK_OEM_MINUS.0 => self.adjust_zoom(1.0 / 1.18),
+                0x30 => {                                                      // Ctrl+0 Fit Width
+                    if let Some(doc) = self.state.current_doc_mut() {
+                        doc.fit_mode = FitMode::FitWidth;
+                        doc.scroll_x = 0.0;
+                    }
+                    self.request_redraw();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Navigation shortcuts when not typing in search
+        if !self.state.search_focused && !self.state.docs.is_empty() {
+            let vw = self.dip_w();
+            let vh = self.viewport_h();
+            let cur = self
+                .state
+                .current_doc()
+                .map(|d| d.current_page_index(vw, vh))
+                .unwrap_or(0);
+            let total = self.state.current_doc().map(|d| d.page_count()).unwrap_or(1);
+
+            match vk {
+                v if v == VK_NEXT.0 || v == VK_RIGHT.0 => {
+                    self.jump_to_page((cur + 1).min(total.saturating_sub(1)));
+                }
+                v if v == VK_PRIOR.0 || v == VK_LEFT.0 => {
+                    self.jump_to_page(cur.saturating_sub(1));
+                }
+                v if v == VK_HOME.0 => self.jump_to_page(0),
+                v if v == VK_END.0 => self.jump_to_page(total.saturating_sub(1)),
+                v if v == VK_DOWN.0 => self.handle_mouse_wheel(-120, false, false),
+                v if v == VK_UP.0 => self.handle_mouse_wheel(120, false, false),
+                0x52 => self.execute_action(UiAction::RotatePage), // R
+                _ => {}
+            }
+        }
+    }
+
+    fn handle_key_up(&mut self, vk: u16) {
+        if vk == VK_SPACE.0 {
+            self.state.space_held = false;
+        }
+        // When user releases Ctrl after Ctrl+Tab switching, commit the selected PDF & collapse Dynamic Island
+        if vk == VK_CONTROL.0 && self.state.island_ctrl_held {
+            let target = self.state.island_selected;
+            self.state.island_ctrl_held = false;
+            let vw = self.dip_w();
+            let vh = self.viewport_h();
+            self.state.switch_to_doc(target, vw, vh);
+            self.ensure_anim_timer();
+            self.request_redraw();
+        }
+    }
+
+    fn handle_char(&mut self, ch: char) {
+        if ch.is_control() {
+            return;
+        }
+        match self.state.modal {
+            ActiveModal::PageJump => {
+                if ch.is_ascii_digit() && self.state.page_jump_buf.len() < 7 {
+                    self.state.page_jump_buf.push(ch);
+                    self.request_redraw();
+                }
+            }
+            ActiveModal::PrintExtract => {
+                if (ch.is_ascii_digit() || matches!(ch, '-' | ',' | ' '))
+                    && self.state.print_range_buf.len() < 48
+                {
+                    self.state.print_range_buf.push(ch);
+                    self.request_redraw();
+                }
+            }
+            ActiveModal::None if self.state.search_open && self.state.search_focused => {
+                if self.state.search_query.len() < 64 {
+                    self.state.search_query.push(ch);
+                    self.run_search();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn hit_test_nc(&self, screen_x: i32, screen_y: i32) -> LRESULT {
+        if self.state.fullscreen {
+            return LRESULT(HTCLIENT as isize);
+        }
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        unsafe {
+            let _ = ScreenToClient(self.hwnd, &mut pt);
+        }
+        let s = self.scale();
+        let x = (pt.x as f32) / s;
+        let y = (pt.y as f32) / s;
+        let w = self.dip_w();
+        let h = self.dip_h();
+        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
+
+        // Full window resize handles on all 8 edges when not maximized
+        if !maximized {
+            let border = 6.0;
+            let left = x < border;
+            let right = x >= w - border;
+            let top = y < border;
+            let bottom = y >= h - border;
+            if top && left {
+                return LRESULT(HTTOPLEFT as isize);
+            }
+            if top && right {
+                return LRESULT(HTTOPRIGHT as isize);
+            }
+            if bottom && left {
+                return LRESULT(HTBOTTOMLEFT as isize);
+            }
+            if bottom && right {
+                return LRESULT(HTBOTTOMRIGHT as isize);
+            }
+            if left {
+                return LRESULT(HTLEFT as isize);
+            }
+            if right {
+                return LRESULT(HTRIGHT as isize);
+            }
+            if top {
+                return LRESULT(HTTOP as isize);
+            }
+            if bottom {
+                return LRESULT(HTBOTTOM as isize);
+            }
+        }
+
+        // Custom minimal titlebar hit-testing
+        if y >= 0.0 && y < TITLEBAR_H {
+            // Windows 11 Snap Layouts flyout works automatically when Maximize button reports HTMAXBUTTON
+            let max_left = w - WIN_BTN_W * 2.0;
+            let max_right = w - WIN_BTN_W;
+            if x >= max_left && x < max_right && self.state.modal == ActiveModal::None {
+                return LRESULT(HTMAXBUTTON as isize);
+            }
+            // Minimize and Close buttons handled as client clicks
+            if x >= w - WIN_BTN_W * 3.0 {
+                return LRESULT(HTCLIENT as isize);
+            }
+            // Keep centered PDF name interactive when 2+ PDFs open so Dynamic Island hover triggers cleanly
+            if self.state.docs.len() > 1 && rect_contains(self.ui.layout.title_hit_rect, x, y) {
+                return LRESULT(HTCLIENT as isize);
+            }
+            if self.state.modal == ActiveModal::None {
+                return LRESULT(HTCAPTION as isize);
+            }
+        }
+
+        LRESULT(HTCLIENT as isize)
+    }
+
+    fn update_cursor(&self) {
+        let cursor_id = if self.state.is_panning || self.state.space_held {
+            IDC_HAND
+        } else if self.ui.layout.hit_test_action(self.state.cursor_x, self.state.cursor_y).is_some()
+        {
+            IDC_HAND
+        } else if self.ui.layout.is_over_chrome(&self.state, self.state.cursor_x, self.state.cursor_y)
+        {
+            IDC_ARROW
+        } else if self
+            .ui
+            .layout
+            .hit_test_page(&self.state, self.state.cursor_x, self.state.cursor_y)
+            .is_some()
+        {
+            match self.state.tool {
+                ToolMode::TextSelect | ToolMode::TextHighlight => IDC_IBEAM,
+                ToolMode::FreehandHighlight
+                | ToolMode::Pen
+                | ToolMode::Eraser
+                | ToolMode::OcrSelect => IDC_CROSS,
+            }
+        } else {
+            IDC_ARROW
+        };
+
+        unsafe {
+            if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                SetCursor(cur);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    match msg {
+        WM_ERASEBKGND => LRESULT(1),
+
+        WM_NCCALCSIZE => {
+            if wparam.0 != 0 && !app.state.fullscreen {
+                let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                if IsZoomed(hwnd).as_bool() {
+                    // Trim hidden resize border when maximized so content aligns flush to screen edge
+                    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+                    let mut mi = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                        params.rgrc[0] = mi.rcWork;
+                    }
+                }
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            app.hit_test_nc(sx, sy)
+        }
+
+        WM_NCMOUSEMOVE => {
+            // Update hover state on custom Maximize button when Windows reports HTMAXBUTTON
+            let mut pt = POINT {
+                x: (lparam.0 & 0xFFFF) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let s = app.scale();
+            app.state.cursor_x = (pt.x as f32) / s;
+            app.state.cursor_y = (pt.y as f32) / s;
+            app.request_redraw();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_NCLBUTTONDOWN => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_NCLBUTTONUP => {
+            if wparam.0 as u32 == HTMAXBUTTON {
+                app.toggle_maximize();
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                app.update_cursor();
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_SIZE => {
+            app.phys_w = ((lparam.0 & 0xFFFF) as u32).max(1);
+            app.phys_h = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
+            app.ui.resize(app.phys_w, app.phys_h, app.dpi);
+            app.request_redraw();
+            LRESULT(0)
+        }
+
+        WM_DPICHANGED => {
+            app.dpi = ((wparam.0 & 0xFFFF) as u32).max(96) as f32;
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND::default(),
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOOWNERZORDER,
+            );
+            app.ui.resize(app.phys_w, app.phys_h, app.dpi);
+            app.request_redraw();
+            LRESULT(0)
+        }
+
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let maximized = IsZoomed(hwnd).as_bool();
+            app.ui
+                .render(hwnd, &mut app.state, app.phys_w, app.phys_h, app.dpi, maximized);
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+
+        WM_TIMER => {
+            if wparam.0 == ANIM_TIMER_ID {
+                let now = Instant::now();
+                let dt = now.duration_since(app.state.last_frame_time).as_secs_f32();
+                app.state.last_frame_time = now;
+                let still_animating = app.state.step_animations(dt);
+                if !still_animating {
+                    app.stop_anim_timer();
+                }
+                app.request_redraw();
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSEMOVE => {
+            let (x, y) = app.to_dip(lparam);
+            app.handle_mouse_move(x, y);
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            app.tracking_mouse = false;
+            app.state.mouse_in_edge_zone = false;
+            app.state.island_hover_title = false;
+            app.state.island_hover_panel = false;
+            app.ensure_anim_timer();
+            app.request_redraw();
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDOWN => {
+            let (x, y) = app.to_dip(lparam);
+            app.handle_lbutton_down(x, y);
+            LRESULT(0)
+        }
+
+        WM_LBUTTONUP => {
+            app.handle_lbutton_up();
+            LRESULT(0)
+        }
+
+        WM_LBUTTONDBLCLK => {
+            let (x, y) = app.to_dip(lparam);
+            if !app.state.fullscreen && y < TITLEBAR_H && x < app.dip_w() - WIN_BTN_W * 3.0 {
+                app.toggle_maximize();
+            }
+            LRESULT(0)
+        }
+
+        WM_MBUTTONDOWN => {
+            let (x, y) = app.to_dip(lparam);
+            // Middle-click a Dynamic Island card to close that PDF quickly
+            if app.state.island_anim > 0.2 {
+                if let Some(UiAction::SwitchDoc(idx)) = app.ui.layout.hit_test_action(x, y) {
+                    app.execute_action(UiAction::CloseDoc(idx));
+                    return LRESULT(0);
+                }
+            }
+            app.state.is_panning = true;
+            app.state.pan_last_x = x;
+            app.state.pan_last_y = y;
+            SetCapture(hwnd);
+            LRESULT(0)
+        }
+
+        WM_MBUTTONUP => {
+            let _ = ReleaseCapture();
+            app.state.is_panning = false;
+            LRESULT(0)
+        }
+
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            let ctrl = is_vk_down(VK_CONTROL.0);
+            let shift = is_vk_down(VK_SHIFT.0);
+            app.handle_mouse_wheel(delta, ctrl, shift);
+            LRESULT(0)
+        }
+
+        WM_MOUSEHWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            app.handle_mouse_wheel(-delta, false, true);
+            LRESULT(0)
+        }
+
+        WM_KEYDOWN => {
+            app.handle_key_down((wparam.0 & 0xFFFF) as u16);
+            LRESULT(0)
+        }
+
+        WM_KEYUP => {
+            app.handle_key_up((wparam.0 & 0xFFFF) as u16);
+            LRESULT(0)
+        }
+
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                app.handle_char(ch);
+            }
+            LRESULT(0)
+        }
+
+        WM_DROPFILES => {
+            let hdrop = HDROP(wparam.0 as *mut c_void);
+            let count = DragQueryFileW(hdrop, u32::MAX, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len as usize) + 1];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    let path_str = String::from_utf16_lossy(&buf[..len as usize]);
+                    let path = PathBuf::from(path_str);
+                    if path
+                        .extension()
+                        .map(|e| e.eq_ignore_ascii_case("pdf"))
+                        .unwrap_or(false)
+                    {
+                        app.open_path(&path);
+                    }
+                }
+            }
+            DragFinish(hdrop);
+            LRESULT(0)
+        }
+
+        WM_COPYDATA => {
+            let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+            if cds.dwData == COPYDATA_OPEN_FILE && !cds.lpData.is_null() && cds.cbData >= 2 {
+                let u16_len = (cds.cbData as usize) / 2;
+                let slice = std::slice::from_raw_parts(cds.lpData as *const u16, u16_len);
+                let trimmed = match slice.iter().position(|&c| c == 0) {
+                    Some(end) => &slice[..end],
+                    None => slice,
+                };
+                let path = PathBuf::from(std::ffi::OsString::from_wide(trimmed));
+                if path.exists() {
+                    app.open_path(&path);
+                }
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+                return LRESULT(1);
+            }
+            LRESULT(0)
+        }
+
+        WM_APP_OCR_DONE => {
+            app.handle_ocr_done();
+            LRESULT(0)
+        }
+
+        WM_CLOSE => {
+            // Prompt to save any document with unsaved embedded annotations before exit
+            for i in 0..app.state.docs.len() {
+                if !app.confirm_close_doc(i) {
+                    return LRESULT(0);
+                }
+            }
+            let vw = app.dip_w();
+            let vh = app.viewport_h();
+            app.state.flush_all_positions(vw, vh);
+            app.stop_anim_timer();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn is_vk_down(vk: u16) -> bool {
+    unsafe { (GetKeyState(vk as i32) as u16 & 0x8000) != 0 }
+}
+
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+fn show_error_box(hwnd: HWND, msg: &str) {
+    let m = to_wide_null(msg);
+    let c = to_wide_null("PDF");
+    unsafe {
+        MessageBoxW(hwnd, PCWSTR(m.as_ptr()), PCWSTR(c.as_ptr()), MB_OK | MB_ICONERROR);
+    }
+}
+
+fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let byte_len = wide.len() * 2;
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, byte_len) {
+            let dst = GlobalLock(hmem) as *mut u16;
+            if !dst.is_null() {
+                ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(
+                    CF_UNICODETEXT_FMT,
+                    windows::Win32::Foundation::HANDLE(hmem.0),
+                );
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+fn show_open_pdf_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "PDF Documents (*.pdf)\0*.pdf\0All Files (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+        ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+        if GetOpenFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            if end > 0 {
+                return Some(PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..end])));
+            }
+        }
+    }
+    None
+}
+
+fn show_save_pdf_dialog(hwnd: HWND, default_name: &str) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let def_w: Vec<u16> = default_name.encode_utf16().collect();
+    let copy_len = def_w.len().min(file_buf.len() - 1);
+    file_buf[..copy_len].copy_from_slice(&def_w[..copy_len]);
+
+    let filter: Vec<u16> = "PDF Document (*.pdf)\0*.pdf\0\0".encode_utf16().collect();
+    let def_ext = to_wide_null("pdf");
+
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = PCWSTR(filter.as_ptr());
+        ofn.lpstrFile = PWSTR(file_buf.as_mut_ptr());
+        ofn.nMaxFile = file_buf.len() as u32;
+        ofn.lpstrDefExt = PCWSTR(def_ext.as_ptr());
+        ofn.Flags = OFN_EXPLORER | OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+        if GetSaveFileNameW(&mut ofn).as_bool() {
+            let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+            if end > 0 {
+                return Some(PathBuf::from(std::ffi::OsString::from_wide(&file_buf[..end])));
+            }
+        }
+    }
+    None
+}
+
+/// Parses human-friendly page ranges like `"1-5, 8, 12-15"` (or empty = all pages) into 0-based indices.
+fn parse_page_range_indices(spec: &str, total: usize) -> Vec<usize> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return (0..total).collect();
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            continue;
+        }
+        if let Some((a_str, b_str)) = token.split_once('-') {
+            let Ok(a) = a_str.trim().parse::<usize>() else { continue };
+            let Ok(b) = b_str.trim().parse::<usize>() else { continue };
+            if a == 0 || b == 0 {
+                continue;
+            }
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            for p in lo..=hi.min(total) {
+                out.push(p - 1);
+            }
+        } else if let Ok(p) = token.parse::<usize>() {
+            if p >= 1 && p <= total {
+                out.push(p - 1);
+            }
+        }
+    }
+    out
+}
+
+/// Forwards CLI PDF file arguments to an already-running `PDF.exe` window (single-instance Dynamic Island).
+fn forward_to_existing_instance(args: &[PathBuf]) -> bool {
+    unsafe {
+        let Ok(existing) = FindWindowW(WINDOW_CLASS, PCWSTR::null()) else {
+            return false;
+        };
+        if existing.0.is_null() {
+            return false;
+        }
+        for path in args {
+            let wide = to_wide_null(&path.to_string_lossy());
+            let cds = COPYDATASTRUCT {
+                dwData: COPYDATA_OPEN_FILE,
+                cbData: (wide.len() * 2) as u32,
+                lpData: wide.as_ptr() as *mut c_void,
+            };
+            SendMessageW(
+                existing,
+                WM_COPYDATA,
+                WPARAM(0),
+                LPARAM(&cds as *const _ as isize),
+            );
+        }
+        let _ = ShowWindow(existing, SW_RESTORE);
+        let _ = SetForegroundWindow(existing);
+        true
+    }
+}
+
+fn main() {
+    let cli_paths: Vec<PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(PathBuf::from)
+        .filter(|p| p.exists())
+        .collect();
+
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+        // Single-instance check: open new files into the existing window for Dynamic Island switching
+        let _mutex = CreateMutexW(None, false, MUTEX_NAME);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            if forward_to_existing_instance(&cli_paths) {
+                CoUninitialize();
+                return;
+            }
+        }
+
+        let api = match PdfiumApi::load() {
+            Ok(a) => a,
+            Err(e) => {
+                show_error_box(HWND::default(), &format!("Failed to load PDF engine:\n{}", e));
+                CoUninitialize();
+                return;
+            }
+        };
+
+        let ui = match UiRenderer::new() {
+            Ok(u) => u,
+            Err(e) => {
+                show_error_box(HWND::default(), &format!("Failed to initialize Direct2D:\n{}", e));
+                CoUninitialize();
+                return;
+            }
+        };
+
+        let hinstance: HINSTANCE = GetModuleHandleW(None)
+            .map(|m| m.into())
+            .unwrap_or_default();
+        let app_icon = LoadIconW(hinstance, PCWSTR(1 as *const u16)).unwrap_or_default();
+        let arrow_cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hIcon: app_icon,
+            hIconSm: app_icon,
+            hCursor: arrow_cursor,
+            lpszClassName: WINDOW_CLASS,
+            ..Default::default()
+        };
+        RegisterClassExW(&wc);
+
+        let hwnd = match CreateWindowExW(
+            Default::default(),
+            WINDOW_CLASS,
+            w!("PDF"),
+            WS_OVERLAPPEDWINDOW | WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            1180,
+            820,
+            HWND::default(),
+            HMENU::default(),
+            hinstance,
+            None,
+        ) {
+            Ok(h) => h,
+            Err(e) => {
+                show_error_box(HWND::default(), &format!("Failed to create window: {}", e));
+                CoUninitialize();
+                return;
+            }
+        };
+
+        let state = AppState::new(api);
+        let mut app = Box::new(WindowApp::new(hwnd, state, ui));
+        app.apply_dwm_styling();
+
+        let app_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, app_ptr as isize);
+
+        // Force WM_NCCALCSIZE to take effect before initial paint
+        let _ = SetWindowPos(
+            hwnd,
+            HWND::default(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED | windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE,
+        );
+        DragAcceptFiles(hwnd, true);
+
+        for path in &cli_paths {
+            (*app_ptr).open_path(path);
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = UpdateWindow(hwnd);
+
+        // Pure event-driven Win32 loop: sleeps at 0% CPU & 0% GPU when idle
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        // Clean shutdown & resource drop
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(app_ptr));
+        CoUninitialize();
+    }
+}

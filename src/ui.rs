@@ -1,0 +1,3010 @@
+use std::ffi::c_void;
+use std::time::Instant;
+
+use windows::core::{w, Error};
+use windows::Win32::Foundation::{D2DERR_RECREATE_TARGET, HWND};
+use windows::Win32::Graphics::Direct2D::Common::{
+    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1SolidColorBrush,
+    ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
+    D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+};
+use windows::Win32::Graphics::DirectWrite::{
+    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
+    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_MEASURING_MODE_NATURAL,
+    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_TRIMMING,
+    DWRITE_TRIMMING_GRANULARITY_CHARACTER, DWRITE_WORD_WRAPPING_NO_WRAP,
+};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
+
+use crate::pdfium::{rotate_norm_rect, NormRect};
+use crate::registry;
+use crate::state::{
+    ActiveModal, AppState, CacheKey, FitMode, PagePlacement, SidebarSide, ToolMode, ViewMode,
+};
+use crate::theme::{
+    apply_pdf_color_mode, Color, PdfColorMode, ThemePalette, ThemePreset, HIGHLIGHT_COLORS,
+    PEN_COLORS,
+};
+
+pub const TITLEBAR_H: f32 = 38.0;
+pub const WIN_BTN_W: f32 = 46.0;
+pub const SIDEBAR_W: f32 = 48.0;
+pub const THUMB_DRAWER_W: f32 = 212.0;
+pub const THUMB_ITEM_H: f32 = 176.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    // Title bar window controls
+    WinMinimize,
+    WinMaximize,
+    WinClose,
+
+    // Empty state / file
+    OpenFile,
+    SaveFile,
+
+    // Sidebar controls
+    ToggleSidebar,
+    ToggleThumbs,
+    SetTool(ToolMode),
+    SelectHighlightColor(usize),
+    SelectPenColor(usize),
+    ZoomIn,
+    ZoomOut,
+    CycleFitMode,
+    OpenPageJump,
+    ToggleViewMode,
+    RotatePage,
+    ToggleSearch,
+    OpenPrintModal,
+    ToggleFullscreen,
+    OpenSettings,
+
+    // Thumbnail item click
+    JumpToPage(usize),
+
+    // Dynamic Island switcher
+    SwitchDoc(usize),
+    CloseDoc(usize),
+
+    // Search bar
+    SearchPrev,
+    SearchNext,
+    CloseSearch,
+
+    // Modals
+    CloseModal,
+    SetTheme(ThemePreset),
+    SetPdfColorMode(PdfColorMode),
+    SetSidebarSide(SidebarSide),
+    ToggleAutoHide,
+    ToggleSmoothScroll,
+    RegisterDefaultApp,
+    UnregisterDefaultApp,
+
+    // Print / Extract modal
+    PrintRangeAll,
+    PrintRangeCurrent,
+    ExtractRangeToPdf,
+    PrintToPhysicalPrinter,
+
+    // Page jump submit
+    ConfirmPageJump,
+}
+
+#[derive(Debug, Clone)]
+pub struct HitRegion {
+    pub rect: D2D_RECT_F,
+    pub action: UiAction,
+    pub tooltip: Option<&'static str>,
+}
+
+/// Snapshot of layout geometry computed on the most recent frame for instant mouse hit-testing.
+#[derive(Default)]
+pub struct FrameLayout {
+    pub win_w: f32,
+    pub win_h: f32,
+    pub top_offset: f32,
+    pub title_hit_rect: D2D_RECT_F,
+    pub island_panel_rect: D2D_RECT_F,
+    pub thumb_drawer_rect: D2D_RECT_F,
+    pub sidebar_rect: D2D_RECT_F,
+    pub search_bar_rect: D2D_RECT_F,
+    pub modal_rect: D2D_RECT_F,
+    pub visible_pages: Vec<PagePlacement>,
+    pub total_doc_h: f32,
+    pub total_doc_w: f32,
+    pub hit_regions: Vec<HitRegion>,
+    pub hovered_tooltip: Option<(D2D_RECT_F, &'static str)>,
+}
+
+impl FrameLayout {
+    pub fn hit_test_action(&self, x: f32, y: f32) -> Option<UiAction> {
+        // Iterate in reverse so topmost drawn elements (modals, island, popovers) win
+        for region in self.hit_regions.iter().rev() {
+            if rect_contains(region.rect, x, y) {
+                return Some(region.action);
+            }
+        }
+        None
+    }
+
+    pub fn is_over_chrome(&self, state: &AppState, x: f32, y: f32) -> bool {
+        if state.modal != ActiveModal::None {
+            return true;
+        }
+        if !state.fullscreen && y < TITLEBAR_H {
+            return true;
+        }
+        if state.island_anim > 0.05 && rect_contains(self.island_panel_rect, x, y) {
+            return true;
+        }
+        if state.thumbs_anim > 0.05 && rect_contains(self.thumb_drawer_rect, x, y) {
+            return true;
+        }
+        if state.search_open && rect_contains(self.search_bar_rect, x, y) {
+            return true;
+        }
+        if rect_contains(self.sidebar_rect, x, y) {
+            return true;
+        }
+        self.hit_test_action(x, y).is_some()
+    }
+
+    /// Maps a window DIP coordinate `(x, y)` to `(page_index, screen_norm_x, screen_norm_y)`.
+    pub fn hit_test_page(&self, state: &AppState, x: f32, y: f32) -> Option<(usize, f32, f32)> {
+        let doc = state.current_doc()?;
+        let canvas_y = y - self.top_offset + doc.scroll_y;
+        let canvas_x = x + doc.scroll_x;
+        for p in &self.visible_pages {
+            if canvas_x >= p.x && canvas_x <= p.x + p.w && canvas_y >= p.y && canvas_y <= p.y + p.h {
+                let nx = ((canvas_x - p.x) / p.w.max(1.0)).clamp(0.0, 1.0);
+                let ny = ((canvas_y - p.y) / p.h.max(1.0)).clamp(0.0, 1.0);
+                return Some((p.page_index, nx, ny));
+            }
+        }
+        None
+    }
+}
+
+#[inline]
+pub fn rect_contains(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+#[inline]
+pub fn mk_rect(l: f32, t: f32, r: f32, b: f32) -> D2D_RECT_F {
+    D2D_RECT_F {
+        left: l,
+        top: t,
+        right: r,
+        bottom: b,
+    }
+}
+
+pub struct UiRenderer {
+    d2d_factory: ID2D1Factory,
+    dwrite_factory: IDWriteFactory,
+    rt: Option<ID2D1HwndRenderTarget>,
+    brush: Option<ID2D1SolidColorBrush>,
+    round_stroke: ID2D1StrokeStyle,
+
+    fmt_title: IDWriteTextFormat,
+    fmt_body: IDWriteTextFormat,
+    fmt_body_center: IDWriteTextFormat,
+    fmt_small: IDWriteTextFormat,
+    fmt_small_center: IDWriteTextFormat,
+    fmt_small_right: IDWriteTextFormat,
+    fmt_heading: IDWriteTextFormat,
+    fmt_mono: IDWriteTextFormat,
+
+    pub layout: FrameLayout,
+}
+
+impl UiRenderer {
+    pub fn new() -> Result<Self, String> {
+        unsafe {
+            let d2d_factory: ID2D1Factory =
+                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                    .map_err(|e| format!("D2D1CreateFactory failed: {}", e))?;
+
+            let dwrite_factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory failed: {}", e))?;
+
+            let stroke_props = D2D1_STROKE_STYLE_PROPERTIES {
+                startCap: D2D1_CAP_STYLE_ROUND,
+                endCap: D2D1_CAP_STYLE_ROUND,
+                dashCap: D2D1_CAP_STYLE_ROUND,
+                lineJoin: D2D1_LINE_JOIN_ROUND,
+                miterLimit: 10.0,
+                dashStyle: D2D1_DASH_STYLE_SOLID,
+                dashOffset: 0.0,
+            };
+            let round_stroke = d2d_factory
+                .CreateStrokeStyle(&stroke_props, None)
+                .map_err(|e| format!("CreateStrokeStyle failed: {}", e))?;
+
+            let make_fmt = |font: windows::core::PCWSTR,
+                            size: f32,
+                            weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
+                            halign: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
+                            valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT|
+             -> Result<IDWriteTextFormat, String> {
+                let fmt = dwrite_factory
+                    .CreateTextFormat(
+                        font,
+                        None,
+                        weight,
+                        DWRITE_FONT_STYLE_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        size,
+                        w!("en-us"),
+                    )
+                    .map_err(|e| format!("CreateTextFormat failed: {}", e))?;
+                let _ = fmt.SetTextAlignment(halign);
+                let _ = fmt.SetParagraphAlignment(valign);
+                let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+                if let Ok(sign) = dwrite_factory.CreateEllipsisTrimmingSign(&fmt) {
+                    let trim = DWRITE_TRIMMING {
+                        granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                        delimiter: 0,
+                        delimiterCount: 0,
+                    };
+                    let _ = fmt.SetTrimming(&trim, &sign);
+                }
+                Ok(fmt)
+            };
+
+            let fmt_title = make_fmt(
+                w!("Segoe UI"),
+                13.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_body = make_fmt(
+                w!("Segoe UI"),
+                13.0,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_body_center = make_fmt(
+                w!("Segoe UI"),
+                13.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_small = make_fmt(
+                w!("Segoe UI"),
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_small_center = make_fmt(
+                w!("Segoe UI"),
+                11.0,
+                DWRITE_FONT_WEIGHT_MEDIUM,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_small_right = make_fmt(
+                w!("Segoe UI"),
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+            let fmt_heading = make_fmt(
+                w!("Segoe UI"),
+                16.0,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                DWRITE_TEXT_ALIGNMENT_LEADING,
+                DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
+            )?;
+            let fmt_mono = make_fmt(
+                w!("Consolas"),
+                11.5,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_TEXT_ALIGNMENT_CENTER,
+                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+            )?;
+
+            Ok(Self {
+                d2d_factory,
+                dwrite_factory,
+                rt: None,
+                brush: None,
+                round_stroke,
+                fmt_title,
+                fmt_body,
+                fmt_body_center,
+                fmt_small,
+                fmt_small_center,
+                fmt_small_right,
+                fmt_heading,
+                fmt_mono,
+                layout: FrameLayout::default(),
+            })
+        }
+    }
+
+    pub fn ensure_render_target(
+        &mut self,
+        hwnd: HWND,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+    ) -> Result<(), String> {
+        if self.rt.is_some() {
+            return Ok(());
+        }
+        unsafe {
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
+            let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
+                hwnd,
+                pixelSize: D2D_SIZE_U {
+                    width: phys_w.max(1),
+                    height: phys_h.max(1),
+                },
+                presentOptions: D2D1_PRESENT_OPTIONS_NONE,
+            };
+            let rt = self
+                .d2d_factory
+                .CreateHwndRenderTarget(&rt_props, &hwnd_props)
+                .map_err(|e| format!("CreateHwndRenderTarget failed: {}", e))?;
+            rt.SetDpi(dpi, dpi);
+            let brush = rt
+                .CreateSolidColorBrush(&Color::from_hex(0xFFFFFF).to_d2d(), None)
+                .map_err(|e| format!("CreateSolidColorBrush failed: {}", e))?;
+            self.rt = Some(rt);
+            self.brush = Some(brush);
+        }
+        Ok(())
+    }
+
+    pub fn resize(&mut self, phys_w: u32, phys_h: u32, dpi: f32) {
+        if let Some(rt) = &self.rt {
+            unsafe {
+                rt.SetDpi(dpi, dpi);
+                let _ = rt.Resize(&D2D_SIZE_U {
+                    width: phys_w.max(1),
+                    height: phys_h.max(1),
+                });
+            }
+        }
+    }
+
+    pub fn discard_device_resources(&mut self, state: &mut AppState) {
+        state.page_cache.clear();
+        state.thumb_cache.clear();
+        for doc in &mut state.docs {
+            doc.switcher_thumb = None;
+        }
+        self.brush = None;
+        self.rt = None;
+    }
+
+    fn upload_bitmap(rt: &ID2D1HwndRenderTarget, bgra: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap> {
+        let props = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_IGNORE,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        unsafe {
+            rt.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(bgra.as_ptr() as *const c_void),
+                w * 4,
+                &props,
+            )
+            .ok()
+        }
+    }
+
+    pub fn render(
+        &mut self,
+        hwnd: HWND,
+        state: &mut AppState,
+        phys_w: u32,
+        phys_h: u32,
+        dpi: f32,
+        is_maximized: bool,
+    ) {
+        if self.ensure_render_target(hwnd, phys_w, phys_h, dpi).is_err() {
+            return;
+        }
+
+        let scale_dpi = (dpi / 96.0).max(1.0);
+        let win_w = (phys_w as f32) / scale_dpi;
+        let win_h = (phys_h as f32) / scale_dpi;
+        let top_offset = if state.fullscreen { 0.0 } else { TITLEBAR_H };
+        let viewport_h = (win_h - top_offset).max(1.0);
+
+        let palette = ThemePalette::for_preset(state.settings().theme);
+        let pdf_color_mode = state.settings().pdf_color_mode;
+        let color_tag = state.pdf_color_mode_tag();
+
+        // Reset hit-test state for this frame
+        self.layout.win_w = win_w;
+        self.layout.win_h = win_h;
+        self.layout.top_offset = top_offset;
+        self.layout.hit_regions.clear();
+        self.layout.hovered_tooltip = None;
+        self.layout.island_panel_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+        self.layout.thumb_drawer_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+        self.layout.sidebar_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+        self.layout.search_bar_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+        self.layout.modal_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+
+        // Compute visible PDF pages before entering D2D draw pass
+        let (visible_pages, total_h, total_w) = if let Some(doc) = state.current_doc_mut() {
+            let (pages, th, tw) = doc.compute_visible_layout(win_w, viewport_h);
+            let max_sy = (th - viewport_h).max(0.0);
+            let max_sx = (tw - win_w).max(0.0);
+            doc.scroll_y = doc.scroll_y.clamp(0.0, max_sy);
+            doc.target_scroll_y = doc.target_scroll_y.clamp(0.0, max_sy);
+            doc.scroll_x = doc.scroll_x.clamp(0.0, max_sx);
+            (pages, th, tw)
+        } else {
+            (Vec::new(), 0.0, 0.0)
+        };
+
+        self.layout.visible_pages = visible_pages;
+        self.layout.total_doc_h = total_h;
+        self.layout.total_doc_w = total_w;
+
+        // Detect page change to gently pulse the collapsed auto-hide pill
+        if let Some(doc) = state.current_doc() {
+            let cur_page = doc.current_page_index(win_w, viewport_h);
+            if cur_page != state.last_observed_page {
+                state.last_observed_page = cur_page;
+                state.pulse_sidebar_pill();
+            }
+        }
+
+        let Some(rt) = self.rt.clone() else { return };
+        let Some(brush) = self.brush.clone() else { return };
+
+        unsafe {
+            rt.BeginDraw();
+            rt.Clear(Some(&palette.canvas_bg.to_d2d()));
+
+            // 1. PDF Viewport or Welcome Screen
+            if state.docs.is_empty() {
+                self.draw_empty_state(&rt, &brush, state, &palette, win_w, win_h, top_offset);
+            } else {
+                self.draw_pdf_viewport(
+                    &rt,
+                    &brush,
+                    state,
+                    &palette,
+                    pdf_color_mode,
+                    color_tag,
+                    scale_dpi,
+                    win_w,
+                    win_h,
+                    top_offset,
+                );
+            }
+
+            // 2. Lazy Page Thumbnail Drawer
+            if !state.docs.is_empty() && state.thumbs_anim > 0.01 {
+                self.draw_thumbnail_drawer(
+                    &rt,
+                    &brush,
+                    state,
+                    &palette,
+                    pdf_color_mode,
+                    color_tag,
+                    win_w,
+                    win_h,
+                    top_offset,
+                );
+            }
+
+            // 3. Floating Collapsible Sidebar (Left or Right, auto-hide pill + expanded toolbar)
+            self.draw_floating_sidebar(&rt, &brush, state, &palette, win_w, win_h, top_offset);
+
+            // 4. Floating Search Bar
+            if state.search_open && !state.docs.is_empty() {
+                self.draw_search_bar(&rt, &brush, state, &palette, win_w, top_offset);
+            }
+
+            // 5. Minimal Custom Title Bar (hidden in fullscreen)
+            if !state.fullscreen {
+                self.draw_titlebar(&rt, &brush, state, &palette, win_w, is_maximized);
+            }
+
+            // 6. Dynamic Island Multi-PDF Switcher (only when 2+ PDFs open)
+            if state.docs.len() > 1 && state.island_anim > 0.01 {
+                self.draw_dynamic_island(
+                    &rt,
+                    &brush,
+                    state,
+                    &palette,
+                    pdf_color_mode,
+                    win_w,
+                    top_offset,
+                );
+            }
+
+            // 7. Hover Tooltip (for sidebar controls)
+            if state.modal == ActiveModal::None {
+                if let Some((btn_rect, tip)) = self.layout.hovered_tooltip {
+                    self.draw_tooltip(&rt, &brush, state, &palette, btn_rect, tip, win_w);
+                }
+            }
+
+            // 8. Active Modal Overlay (Settings, Print/Extract, Page Jump)
+            if state.modal != ActiveModal::None {
+                self.draw_modal(&rt, &brush, state, &palette, win_w, win_h);
+            }
+
+            // 9. Bottom-Center Toast Notification
+            if let Some((msg, until)) = &state.toast {
+                if Instant::now() < *until {
+                    self.draw_toast(&rt, &brush, &palette, msg, win_w, win_h);
+                }
+            }
+
+            let end_res: Result<(), Error> = rt.EndDraw(None, None);
+            if let Err(e) = end_res {
+                if e.code() == D2DERR_RECREATE_TARGET {
+                    self.discard_device_resources(state);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_pdf_viewport(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        palette: &ThemePalette,
+        pdf_color_mode: PdfColorMode,
+        color_tag: u8,
+        scale_dpi: f32,
+        win_w: f32,
+        win_h: f32,
+        top_offset: f32,
+    ) {
+        let clip_rect = mk_rect(0.0, top_offset, win_w, win_h);
+        rt.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        let active_idx = state.active_doc;
+        let doc_id = state.docs[active_idx].id;
+        let scroll_x = state.docs[active_idx].scroll_x;
+        let scroll_y = state.docs[active_idx].scroll_y;
+        let rotation = state.docs[active_idx].rotation;
+        let annot_rev = state.docs[active_idx].annot_revision;
+
+        for p in self.layout.visible_pages.clone() {
+            let sx = p.x - scroll_x;
+            let sy = p.y - scroll_y + top_offset;
+            let page_rect = mk_rect(sx, sy, sx + p.w, sy + p.h);
+
+            // Soft drop shadow beneath page
+            let shadow_rect = D2D1_ROUNDED_RECT {
+                rect: mk_rect(sx + 2.0, sy + 4.0, sx + p.w + 2.0, sy + p.h + 6.0),
+                radiusX: 3.0,
+                radiusY: 3.0,
+            };
+            brush.SetColor(&palette.page_shadow.to_d2d());
+            rt.FillRoundedRectangle(&shadow_rect, brush);
+
+            // Decide full-page vs tile rendering for high zoom memory protection
+            let full_px_w = (p.w * scale_dpi).round().max(1.0) as u32;
+            let full_px_h = (p.h * scale_dpi).round().max(1.0) as u32;
+            let use_tiles = (full_px_w as u64) * (full_px_h as u64) > (2200 * 2200);
+
+            if !use_tiles {
+                let key = CacheKey {
+                    doc_id,
+                    page_index: p.page_index,
+                    width: full_px_w,
+                    height: full_px_h,
+                    tile_x: 0,
+                    tile_y: 0,
+                    rotation,
+                    color_mode_tag: color_tag,
+                    annot_revision: annot_rev,
+                };
+                let bmp = if let Some(cached) = state.page_cache.get(&key) {
+                    Some(cached)
+                } else if let Ok(mut bgra) = state.docs[active_idx].doc.render_page_bgra(
+                    p.page_index,
+                    full_px_w,
+                    full_px_h,
+                    rotation,
+                    false,
+                ) {
+                    apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
+                    if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, full_px_w, full_px_h) {
+                        state.page_cache.insert(key, uploaded.clone(), full_px_w, full_px_h);
+                        Some(uploaded)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(bitmap) = bmp {
+                    rt.DrawBitmap(
+                        &bitmap,
+                        Some(&page_rect),
+                        1.0,
+                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                        None,
+                    );
+                } else {
+                    brush.SetColor(&palette.surface.to_d2d());
+                    rt.FillRectangle(&page_rect, brush);
+                }
+            } else {
+                // Clipped visible-region tile render at extreme zoom (prevents 60+ MB bitmap allocations)
+                let vis_l = sx.max(0.0);
+                let vis_t = sy.max(top_offset);
+                let vis_r = (sx + p.w).min(win_w);
+                let vis_b = (sy + p.h).min(win_h);
+                if vis_r > vis_l + 1.0 && vis_b > vis_t + 1.0 {
+                    // Quantize tile origin to 64px grid so panning reuses cached tiles smoothly
+                    let raw_tx = ((vis_l - sx) * scale_dpi).floor().max(0.0) as i32;
+                    let raw_ty = ((vis_t - sy) * scale_dpi).floor().max(0.0) as i32;
+                    let tile_x = (raw_tx / 64) * 64;
+                    let tile_y = (raw_ty / 64) * 64;
+                    let tile_w = ((((vis_r - sx) * scale_dpi).ceil() as i32 - tile_x)
+                        .clamp(1, (full_px_w as i32 - tile_x).max(1))) as u32;
+                    let tile_h = ((((vis_b - sy) * scale_dpi).ceil() as i32 - tile_y)
+                        .clamp(1, (full_px_h as i32 - tile_y).max(1))) as u32;
+
+                    let key = CacheKey {
+                        doc_id,
+                        page_index: p.page_index,
+                        width: tile_w,
+                        height: tile_h,
+                        tile_x,
+                        tile_y,
+                        rotation,
+                        color_mode_tag: color_tag,
+                        annot_revision: annot_rev,
+                    };
+
+                    let bmp = if let Some(cached) = state.page_cache.get(&key) {
+                        Some(cached)
+                    } else if let Ok(mut bgra) = state.docs[active_idx].doc.render_page_tile_bgra(
+                        p.page_index,
+                        full_px_w as f32,
+                        full_px_h as f32,
+                        tile_x,
+                        tile_y,
+                        tile_w,
+                        tile_h,
+                        rotation,
+                    ) {
+                        apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
+                        if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tile_w, tile_h) {
+                            state.page_cache.insert(key, uploaded.clone(), tile_w, tile_h);
+                            Some(uploaded)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let dest = mk_rect(
+                        sx + (tile_x as f32) / scale_dpi,
+                        sy + (tile_y as f32) / scale_dpi,
+                        sx + ((tile_x as f32) + (tile_w as f32)) / scale_dpi,
+                        sy + ((tile_y as f32) + (tile_h as f32)) / scale_dpi,
+                    );
+                    if let Some(bitmap) = bmp {
+                        rt.DrawBitmap(
+                            &bitmap,
+                            Some(&dest),
+                            1.0,
+                            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                            None,
+                        );
+                    }
+                }
+            }
+
+            // Subtle crisp border around each page
+            brush.SetColor(&palette.border.with_alpha(0.55).to_d2d());
+            rt.DrawRectangle(&page_rect, brush, 1.0, None);
+
+            // Overlay 1: Search match highlights
+            let doc = &state.docs[active_idx];
+            for (mi, m) in doc.search_matches.iter().enumerate() {
+                if m.page_index != p.page_index {
+                    continue;
+                }
+                let col = if mi == doc.search_cursor {
+                    palette.search_match_active
+                } else {
+                    palette.search_match
+                };
+                brush.SetColor(&col.to_d2d());
+                for nr in &m.rects {
+                    let sr = rotate_norm_rect(*nr, rotation);
+                    let r = norm_to_screen(sr, sx, sy, p.w, p.h);
+                    rt.FillRectangle(&r, brush);
+                }
+            }
+
+            // Overlay 2: Text or OCR selection rectangles
+            if let Some(sel) = &doc.selection {
+                if sel.page_index == p.page_index {
+                    brush.SetColor(&palette.selection_fill.to_d2d());
+                    for nr in &sel.rects {
+                        let sr = if sel.from_ocr {
+                            *nr
+                        } else {
+                            rotate_norm_rect(*nr, rotation)
+                        };
+                        let r = norm_to_screen(sr, sx, sy, p.w, p.h);
+                        rt.FillRectangle(&r, brush);
+                    }
+                }
+            }
+
+            // Overlay 3: Active drag rectangle preview (for OCR select or highlight drag)
+            if let Some(drag) = state.active_drag_select {
+                if drag.page_index == p.page_index
+                    && matches!(state.tool, ToolMode::OcrSelect)
+                {
+                    let rx0 = sx + drag.start_nx.min(drag.cur_nx) * p.w;
+                    let ry0 = sy + drag.start_ny.min(drag.cur_ny) * p.h;
+                    let rx1 = sx + drag.start_nx.max(drag.cur_nx) * p.w;
+                    let ry1 = sy + drag.start_ny.max(drag.cur_ny) * p.h;
+                    let r = mk_rect(rx0, ry0, rx1, ry1);
+                    brush.SetColor(&palette.accent.with_alpha(0.18).to_d2d());
+                    rt.FillRectangle(&r, brush);
+                    brush.SetColor(&palette.accent.to_d2d());
+                    rt.DrawRectangle(&r, brush, 1.5, None);
+                }
+            }
+
+            // Overlay 4: Active freehand ink / highlighter stroke preview
+            if let Some(stroke) = &state.active_stroke {
+                if stroke.page_index == p.page_index && stroke.points.len() >= 2 {
+                    let (hex, alpha, width_pts) = if stroke.is_highlighter {
+                        let idx = state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                        (
+                            HIGHLIGHT_COLORS[idx].1,
+                            0.38,
+                            state.settings().freehand_highlight_width_pts,
+                        )
+                    } else {
+                        let idx = state.settings().pen_color_idx % PEN_COLORS.len();
+                        (PEN_COLORS[idx].1, 0.92, state.settings().pen_width_pts)
+                    };
+                    let col = Color::from_hex(hex).with_alpha(alpha);
+                    brush.SetColor(&col.to_d2d());
+                    let scale = doc.effective_scale(win_w, win_h - top_offset, p.page_index);
+                    let stroke_dip = (width_pts * scale).max(1.5);
+
+                    for pair in stroke.points.windows(2) {
+                        let p0 = unrot_pt_to_screen(pair[0].0, pair[0].1, rotation, sx, sy, p.w, p.h);
+                        let p1 = unrot_pt_to_screen(pair[1].0, pair[1].1, rotation, sx, sy, p.w, p.h);
+                        rt.DrawLine(p0, p1, brush, stroke_dip, Some(&self.round_stroke));
+                    }
+                }
+            }
+        }
+
+        // Minimal vertical scrollbar indicator on the edge opposite the sidebar
+        let viewport_h = (win_h - top_offset).max(1.0);
+        if self.layout.total_doc_h > viewport_h + 2.0 {
+            let track_h = viewport_h - 24.0;
+            let thumb_h = ((viewport_h / self.layout.total_doc_h) * track_h).clamp(28.0, track_h);
+            let frac = (scroll_y / (self.layout.total_doc_h - viewport_h).max(1.0)).clamp(0.0, 1.0);
+            let ty = top_offset + 12.0 + frac * (track_h - thumb_h);
+            let tx = match state.settings().sidebar_side {
+                SidebarSide::Left => win_w - 8.0,
+                SidebarSide::Right => 4.0,
+            };
+            let sb = D2D1_ROUNDED_RECT {
+                rect: mk_rect(tx, ty, tx + 4.0, ty + thumb_h),
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            brush.SetColor(&palette.text_muted.with_alpha(0.45).to_d2d());
+            rt.FillRoundedRectangle(&sb, brush);
+        }
+
+        rt.PopAxisAlignedClip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_empty_state(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+        top_offset: f32,
+    ) {
+        let cx = win_w * 0.5;
+        let cy = top_offset + (win_h - top_offset) * 0.48;
+
+        // Minimalist Slate Blue folded-page emblem
+        let doc_w = 58.0;
+        let doc_h = 74.0;
+        let dl = cx - doc_w * 0.5;
+        let dt = cy - 92.0;
+        let page_rr = D2D1_ROUNDED_RECT {
+            rect: mk_rect(dl, dt, dl + doc_w, dt + doc_h),
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&page_rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&page_rr, brush, 1.5, None);
+
+        // Slate Blue bookmark ribbon inside icon
+        brush.SetColor(&palette.accent.to_d2d());
+        let bm = D2D1_ROUNDED_RECT {
+            rect: mk_rect(dl + 11.0, dt, dl + 21.0, dt + 26.0),
+            radiusX: 2.0,
+            radiusY: 2.0,
+        };
+        rt.FillRoundedRectangle(&bm, brush);
+
+        // Subtle text lines on icon
+        brush.SetColor(&palette.text_muted.with_alpha(0.55).to_d2d());
+        for row in 0..3 {
+            let ly = dt + 36.0 + (row as f32) * 10.0;
+            let lw = if row == 2 { 24.0 } else { 36.0 };
+            let line = D2D1_ROUNDED_RECT {
+                rect: mk_rect(dl + 11.0, ly, dl + 11.0 + lw, ly + 4.0),
+                radiusX: 2.0,
+                radiusY: 2.0,
+            };
+            rt.FillRoundedRectangle(&line, brush);
+        }
+
+        // Heading & subtitle
+        self.draw_str(
+            rt,
+            brush,
+            "Drop a PDF anywhere to read",
+            &self.fmt_title,
+            mk_rect(cx - 180.0, cy - 4.0, cx + 180.0, cy + 20.0),
+            palette.text_primary,
+        );
+        self.draw_str(
+            rt,
+            brush,
+            "Instant startup  ·  Soft dark reading  ·  Built-in OCR",
+            &self.fmt_small_center,
+            mk_rect(cx - 210.0, cy + 22.0, cx + 210.0, cy + 42.0),
+            palette.text_secondary,
+        );
+
+        // Open PDF Slate Blue button
+        let btn = mk_rect(cx - 72.0, cy + 58.0, cx + 72.0, cy + 94.0);
+        let hovered = rect_contains(btn, state.cursor_x, state.cursor_y);
+        let btn_rr = D2D1_ROUNDED_RECT {
+            rect: btn,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        brush.SetColor(
+            &(if hovered {
+                palette.accent_hover
+            } else {
+                palette.accent
+            })
+            .to_d2d(),
+        );
+        rt.FillRoundedRectangle(&btn_rr, brush);
+        self.draw_str(
+            rt,
+            brush,
+            "Open PDF",
+            &self.fmt_body_center,
+            btn,
+            Color::from_hex(0xF5F7FA),
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect: btn,
+            action: UiAction::OpenFile,
+            tooltip: None,
+        });
+
+        self.draw_str(
+            rt,
+            brush,
+            "Ctrl+O Open   ·   Ctrl+Tab Switch PDFs   ·   F11 Fullscreen",
+            &self.fmt_small_center,
+            mk_rect(cx - 240.0, cy + 114.0, cx + 240.0, cy + 134.0),
+            palette.text_muted,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_titlebar(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        is_maximized: bool,
+    ) {
+        let tb_rect = mk_rect(0.0, 0.0, win_w, TITLEBAR_H);
+        brush.SetColor(&palette.titlebar_bg.to_d2d());
+        rt.FillRectangle(&tb_rect, brush);
+
+        // Subtle 1px bottom hairline
+        brush.SetColor(&palette.border.with_alpha(0.75).to_d2d());
+        rt.DrawLine(
+            D2D_POINT_2F { x: 0.0, y: TITLEBAR_H - 0.5 },
+            D2D_POINT_2F { x: win_w, y: TITLEBAR_H - 0.5 },
+            brush,
+            1.0,
+            None,
+        );
+
+        // Centered App Name ("PDF") or current PDF filename
+        let title_text = if let Some(doc) = state.current_doc() {
+            if doc.dirty {
+                format!("{}  •", doc.title)
+            } else {
+                doc.title.clone()
+            }
+        } else {
+            "PDF".to_string()
+        };
+
+        let max_title_w = (win_w - WIN_BTN_W * 6.0 - 40.0).clamp(140.0, 480.0);
+        let title_rect = mk_rect(
+            (win_w - max_title_w) * 0.5,
+            4.0,
+            (win_w + max_title_w) * 0.5,
+            TITLEBAR_H - 4.0,
+        );
+        self.layout.title_hit_rect = title_rect;
+
+        // Subtle pill highlight behind centered title when 2+ PDFs are open and hovered
+        if state.docs.len() > 1 && (state.island_hover_title || state.island_open) {
+            let pill = D2D1_ROUNDED_RECT {
+                rect: mk_rect(title_rect.left + 16.0, 6.0, title_rect.right - 16.0, TITLEBAR_H - 6.0),
+                radiusX: 8.0,
+                radiusY: 8.0,
+            };
+            brush.SetColor(&palette.surface_hover.to_d2d());
+            rt.FillRoundedRectangle(&pill, brush);
+        }
+
+        let display_title = if state.docs.len() > 1 {
+            format!("{}  ▾", title_text)
+        } else {
+            title_text
+        };
+        self.draw_str(
+            rt,
+            brush,
+            &display_title,
+            &self.fmt_title,
+            title_rect,
+            palette.text_primary,
+        );
+
+        // Minimal 3 Window Control Buttons: Minimize, Maximize/Restore, Close
+        let close_r = mk_rect(win_w - WIN_BTN_W, 0.0, win_w, TITLEBAR_H);
+        let max_r = mk_rect(win_w - WIN_BTN_W * 2.0, 0.0, win_w - WIN_BTN_W, TITLEBAR_H);
+        let min_r = mk_rect(win_w - WIN_BTN_W * 3.0, 0.0, win_w - WIN_BTN_W * 2.0, TITLEBAR_H);
+
+        // Minimize
+        let min_hov = rect_contains(min_r, state.cursor_x, state.cursor_y);
+        if min_hov {
+            brush.SetColor(&palette.surface_hover.to_d2d());
+            rt.FillRectangle(&min_r, brush);
+        }
+        brush.SetColor(&palette.text_secondary.to_d2d());
+        let mcx = (min_r.left + min_r.right) * 0.5;
+        let mcy = TITLEBAR_H * 0.5;
+        rt.DrawLine(
+            D2D_POINT_2F { x: mcx - 5.0, y: mcy + 0.5 },
+            D2D_POINT_2F { x: mcx + 5.0, y: mcy + 0.5 },
+            brush,
+            1.2,
+            None,
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect: min_r,
+            action: UiAction::WinMinimize,
+            tooltip: None,
+        });
+
+        // Maximize / Restore
+        let max_hov = rect_contains(max_r, state.cursor_x, state.cursor_y);
+        if max_hov {
+            brush.SetColor(&palette.surface_hover.to_d2d());
+            rt.FillRectangle(&max_r, brush);
+        }
+        brush.SetColor(&palette.text_secondary.to_d2d());
+        let xcx = (max_r.left + max_r.right) * 0.5;
+        let xcy = TITLEBAR_H * 0.5;
+        if is_maximized {
+            let back = mk_rect(xcx - 2.5, xcy - 5.0, xcx + 5.0, xcy + 2.5);
+            let front = mk_rect(xcx - 5.0, xcy - 2.5, xcx + 2.5, xcy + 5.0);
+            rt.DrawRectangle(&back, brush, 1.1, None);
+            brush.SetColor(&palette.titlebar_bg.to_d2d());
+            rt.FillRectangle(&front, brush);
+            brush.SetColor(&palette.text_secondary.to_d2d());
+            rt.DrawRectangle(&front, brush, 1.1, None);
+        } else {
+            rt.DrawRectangle(
+                &mk_rect(xcx - 4.5, xcy - 4.5, xcx + 4.5, xcy + 4.5),
+                brush,
+                1.2,
+                None,
+            );
+        }
+        self.layout.hit_regions.push(HitRegion {
+            rect: max_r,
+            action: UiAction::WinMaximize,
+            tooltip: None,
+        });
+
+        // Close
+        let close_hov = rect_contains(close_r, state.cursor_x, state.cursor_y);
+        if close_hov {
+            brush.SetColor(&palette.danger.to_d2d());
+            rt.FillRectangle(&close_r, brush);
+        }
+        brush.SetColor(
+            &(if close_hov {
+                Color::from_hex(0xFFFFFF)
+            } else {
+                palette.text_secondary
+            })
+            .to_d2d(),
+        );
+        let ccx = (close_r.left + close_r.right) * 0.5;
+        let ccy = TITLEBAR_H * 0.5;
+        rt.DrawLine(
+            D2D_POINT_2F { x: ccx - 4.5, y: ccy - 4.5 },
+            D2D_POINT_2F { x: ccx + 4.5, y: ccy + 4.5 },
+            brush,
+            1.3,
+            None,
+        );
+        rt.DrawLine(
+            D2D_POINT_2F { x: ccx + 4.5, y: ccy - 4.5 },
+            D2D_POINT_2F { x: ccx - 4.5, y: ccy + 4.5 },
+            brush,
+            1.3,
+            None,
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::WinClose,
+            tooltip: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_floating_sidebar(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+        top_offset: f32,
+    ) {
+        let side = state.settings().sidebar_side;
+        let margin = 14.0;
+        let base_x = match side {
+            SidebarSide::Left => margin,
+            SidebarSide::Right => win_w - margin - SIDEBAR_W,
+        };
+        let top_y = top_offset + 14.0;
+        let has_doc = !state.docs.is_empty();
+
+        // Collapsed state: shrinks cleanly into a single toggle pill that fades in on 25% edge hover or page change
+        let alpha_vis = state.sidebar_pill_alpha.clamp(0.0, 1.0);
+        if state.sidebar_anim < 0.05 {
+            if alpha_vis < 0.02 {
+                return;
+            }
+            let pill_size = 38.0;
+            let px = match side {
+                SidebarSide::Left => margin,
+                SidebarSide::Right => win_w - margin - pill_size,
+            };
+            let pill_rect = mk_rect(px, top_y, px + pill_size, top_y + pill_size);
+            self.layout.sidebar_rect = pill_rect;
+
+            let hovered = rect_contains(pill_rect, state.cursor_x, state.cursor_y);
+            let rr = D2D1_ROUNDED_RECT {
+                rect: pill_rect,
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            brush.SetColor(
+                &(if hovered {
+                    palette.surface_hover
+                } else {
+                    palette.surface
+                })
+                .with_alpha(alpha_vis * 0.96)
+                .to_d2d(),
+            );
+            rt.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&palette.border.with_alpha(alpha_vis).to_d2d());
+            rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+
+            // Hamburger / expand bars
+            let cx = px + pill_size * 0.5;
+            let cy = top_y + pill_size * 0.5;
+            brush.SetColor(&palette.text_primary.with_alpha(alpha_vis).to_d2d());
+            for dy in [-5.0f32, 0.0, 5.0] {
+                rt.DrawLine(
+                    D2D_POINT_2F { x: cx - 7.0, y: cy + dy },
+                    D2D_POINT_2F { x: cx + 7.0, y: cy + dy },
+                    brush,
+                    1.6,
+                    Some(&self.round_stroke),
+                );
+            }
+
+            if hovered {
+                self.layout.hovered_tooltip = Some((pill_rect, "Expand Sidebar"));
+            }
+            self.layout.hit_regions.push(HitRegion {
+                rect: pill_rect,
+                action: UiAction::ToggleSidebar,
+                tooltip: Some("Expand Sidebar"),
+            });
+            return;
+        }
+
+        // Expanded floating toolbar
+        let btn_h = 31.0;
+        let gap = 3.0;
+        let full_h = if has_doc {
+            (win_h - top_offset - 28.0).min(612.0)
+        } else {
+            152.0
+        };
+        let anim_h = 38.0 + (full_h - 38.0) * state.sidebar_anim;
+        let sb_rect = mk_rect(base_x, top_y, base_x + SIDEBAR_W, top_y + anim_h);
+        self.layout.sidebar_rect = sb_rect;
+
+        // Subtle elevation shadow
+        let shadow_rr = D2D1_ROUNDED_RECT {
+            rect: mk_rect(sb_rect.left, sb_rect.top + 3.0, sb_rect.right, sb_rect.bottom + 5.0),
+            radiusX: 13.0,
+            radiusY: 13.0,
+        };
+        brush.SetColor(&palette.page_shadow.with_alpha(0.32).to_d2d());
+        rt.FillRoundedRectangle(&shadow_rr, brush);
+
+        let sb_rr = D2D1_ROUNDED_RECT {
+            rect: sb_rect,
+            radiusX: 13.0,
+            radiusY: 13.0,
+        };
+        brush.SetColor(&palette.surface.to_d2d());
+        rt.FillRoundedRectangle(&sb_rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&sb_rr, brush, 1.0, None);
+
+        rt.PushAxisAlignedClip(&sb_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        let mut y = top_y + 6.0;
+        let pad_x = 5.0;
+        let bw = SIDEBAR_W - pad_x * 2.0;
+
+        // Helper closure-style macro via inline helper function
+        let mut add_btn = |renderer: &mut Self,
+                           y_pos: &mut f32,
+                           icon: SidebarIcon,
+                           active: bool,
+                           badge_dot: bool,
+                           action: UiAction,
+                           tip: &'static str| {
+            let r = mk_rect(base_x + pad_x, *y_pos, base_x + pad_x + bw, *y_pos + btn_h);
+            let hovered = rect_contains(r, state.cursor_x, state.cursor_y);
+            if active || hovered {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: r,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                let fill = if active {
+                    palette.accent_soft
+                } else {
+                    palette.surface_hover
+                };
+                brush.SetColor(&fill.to_d2d());
+                rt.FillRoundedRectangle(&rr, brush);
+                if active {
+                    brush.SetColor(&palette.accent.with_alpha(0.75).to_d2d());
+                    rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                }
+            }
+            let fg = if active {
+                palette.accent_hover
+            } else if hovered {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            };
+            renderer.draw_sidebar_icon(rt, brush, r, icon, fg);
+            if badge_dot {
+                brush.SetColor(&palette.accent.to_d2d());
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F {
+                            x: r.right - 6.0,
+                            y: r.top + 6.0,
+                        },
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    brush,
+                );
+            }
+            if hovered {
+                renderer.layout.hovered_tooltip = Some((r, tip));
+            }
+            renderer.layout.hit_regions.push(HitRegion {
+                rect: r,
+                action,
+                tooltip: Some(tip),
+            });
+            *y_pos += btn_h + gap;
+        };
+
+        let draw_sep = |y_pos: &mut f32| {
+            brush.SetColor(&palette.border.with_alpha(0.65).to_d2d());
+            rt.DrawLine(
+                D2D_POINT_2F {
+                    x: base_x + 10.0,
+                    y: *y_pos + 2.0,
+                },
+                D2D_POINT_2F {
+                    x: base_x + SIDEBAR_W - 10.0,
+                    y: *y_pos + 2.0,
+                },
+                brush,
+                1.0,
+                None,
+            );
+            *y_pos += 7.0;
+        };
+
+        // Top Collapse button
+        add_btn(
+            self,
+            &mut y,
+            if side == SidebarSide::Left {
+                SidebarIcon::CollapseLeft
+            } else {
+                SidebarIcon::CollapseRight
+            },
+            false,
+            false,
+            UiAction::ToggleSidebar,
+            "Collapse Sidebar",
+        );
+
+        // Open PDF button
+        add_btn(
+            self,
+            &mut y,
+            SidebarIcon::Open,
+            false,
+            false,
+            UiAction::OpenFile,
+            "Open PDF (Ctrl+O)",
+        );
+
+        if has_doc {
+            let doc = state.current_doc().unwrap();
+            let viewport_h = (win_h - top_offset).max(1.0);
+            let cur_page = doc.current_page_index(win_w, viewport_h) + 1;
+            let total_pages = doc.page_count().max(1);
+            let is_two_page = doc.view_mode == ViewMode::TwoPage;
+            let fit_mode = doc.fit_mode;
+            let is_dirty = doc.dirty;
+
+            // Thumbnails / Contents toggle
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Thumbnails,
+                state.thumbs_open,
+                false,
+                UiAction::ToggleThumbs,
+                "Pages & Thumbnails",
+            );
+
+            draw_sep(&mut y);
+
+            // Annotation & Reading Tools
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::CursorText,
+                state.tool == ToolMode::TextSelect,
+                false,
+                UiAction::SetTool(ToolMode::TextSelect),
+                "Text Select (Default)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::TextHighlight,
+                state.tool == ToolMode::TextHighlight,
+                false,
+                UiAction::SetTool(ToolMode::TextHighlight),
+                "Text Highlight",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::FreehandHighlight,
+                state.tool == ToolMode::FreehandHighlight,
+                false,
+                UiAction::SetTool(ToolMode::FreehandHighlight),
+                "Freehand Highlight",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Pen,
+                state.tool == ToolMode::Pen,
+                false,
+                UiAction::SetTool(ToolMode::Pen),
+                "Pen Draw",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Eraser,
+                state.tool == ToolMode::Eraser,
+                false,
+                UiAction::SetTool(ToolMode::Eraser),
+                "Eraser",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Ocr,
+                state.tool == ToolMode::OcrSelect || state.ocr_busy,
+                state.ocr_busy,
+                UiAction::SetTool(ToolMode::OcrSelect),
+                "Built-in OCR Copy",
+            );
+
+            draw_sep(&mut y);
+
+            // Zoom & Fit Controls
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::ZoomIn,
+                false,
+                false,
+                UiAction::ZoomIn,
+                "Zoom In (Ctrl++)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::ZoomOut,
+                false,
+                false,
+                UiAction::ZoomOut,
+                "Zoom Out (Ctrl+-)",
+            );
+            let fit_tip = match fit_mode {
+                FitMode::FitWidth => "Fit Width (click for Fit Page)",
+                FitMode::FitPage => "Fit Page (click for Fit Screen)",
+                FitMode::FitScreen => "Fit Screen (click for Fit Width)",
+                FitMode::Custom => "Fit to Width / Page / Screen",
+            };
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::FitMode,
+                fit_mode != FitMode::Custom,
+                false,
+                UiAction::CycleFitMode,
+                fit_tip,
+            );
+
+            // Compact Page Jumper Pill (`cur / total`)
+            let jp_rect = mk_rect(base_x + 4.0, y, base_x + SIDEBAR_W - 4.0, y + 32.0);
+            let jp_hov = rect_contains(jp_rect, state.cursor_x, state.cursor_y);
+            let jp_rr = D2D1_ROUNDED_RECT {
+                rect: jp_rect,
+                radiusX: 7.0,
+                radiusY: 7.0,
+            };
+            brush.SetColor(
+                &(if jp_hov {
+                    palette.surface_hover
+                } else {
+                    palette.surface_elevated
+                })
+                .to_d2d(),
+            );
+            rt.FillRoundedRectangle(&jp_rr, brush);
+            self.draw_str(
+                rt,
+                brush,
+                &format!("{}", cur_page),
+                &self.fmt_small_center,
+                mk_rect(jp_rect.left, jp_rect.top + 1.0, jp_rect.right, jp_rect.top + 16.0),
+                palette.text_primary,
+            );
+            self.draw_str(
+                rt,
+                brush,
+                &format!("/{}", total_pages),
+                &self.fmt_small_center,
+                mk_rect(jp_rect.left, jp_rect.top + 15.0, jp_rect.right, jp_rect.bottom - 1.0),
+                palette.text_muted,
+            );
+            if jp_hov {
+                self.layout.hovered_tooltip = Some((jp_rect, "Jump to Page (Ctrl+G)"));
+            }
+            self.layout.hit_regions.push(HitRegion {
+                rect: jp_rect,
+                action: UiAction::OpenPageJump,
+                tooltip: Some("Jump to Page (Ctrl+G)"),
+            });
+            y += 35.0;
+
+            // View Mode, Rotate, Search, Print/Extract, Save, Fullscreen
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::TwoPage,
+                is_two_page,
+                false,
+                UiAction::ToggleViewMode,
+                if is_two_page {
+                    "Switch to 1-Page View"
+                } else {
+                    "Switch to 2-Page View"
+                },
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Rotate,
+                false,
+                false,
+                UiAction::RotatePage,
+                "Rotate 90° (R)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Search,
+                state.search_open,
+                false,
+                UiAction::ToggleSearch,
+                "Search Text (Ctrl+F)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Print,
+                false,
+                false,
+                UiAction::OpenPrintModal,
+                "Print / Save Page Range (Ctrl+P)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Save,
+                is_dirty,
+                is_dirty,
+                UiAction::SaveFile,
+                "Save Annotations to PDF (Ctrl+S)",
+            );
+            add_btn(
+                self,
+                &mut y,
+                SidebarIcon::Fullscreen,
+                state.fullscreen,
+                false,
+                UiAction::ToggleFullscreen,
+                "Fullscreen (F11)",
+            );
+        }
+
+        draw_sep(&mut y);
+
+        // Settings button at the bottom of the sidebar
+        add_btn(
+            self,
+            &mut y,
+            SidebarIcon::Settings,
+            state.modal == ActiveModal::Settings,
+            false,
+            UiAction::OpenSettings,
+            "Settings",
+        );
+
+        rt.PopAxisAlignedClip();
+
+        // Companion Color Swatch Pill when Highlight / Pen tool is active
+        if has_doc
+            && state.sidebar_anim > 0.9
+            && matches!(
+                state.tool,
+                ToolMode::TextHighlight | ToolMode::FreehandHighlight | ToolMode::Pen
+            )
+        {
+            let is_pen = state.tool == ToolMode::Pen;
+            let swatches = if is_pen { &PEN_COLORS } else { &HIGHLIGHT_COLORS };
+            let active_swatch = if is_pen {
+                state.settings().pen_color_idx % swatches.len()
+            } else {
+                state.settings().highlight_color_idx % swatches.len()
+            };
+            let sw_w = 34.0;
+            let sw_h = (swatches.len() as f32) * 28.0 + 12.0;
+            let sw_x = match side {
+                SidebarSide::Left => sb_rect.right + 8.0,
+                SidebarSide::Right => sb_rect.left - 8.0 - sw_w,
+            };
+            let sw_y = top_y + 148.0;
+            let sw_rect = mk_rect(sw_x, sw_y, sw_x + sw_w, sw_y + sw_h);
+            let sw_rr = D2D1_ROUNDED_RECT {
+                rect: sw_rect,
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            brush.SetColor(&palette.surface_elevated.to_d2d());
+            rt.FillRoundedRectangle(&sw_rr, brush);
+            brush.SetColor(&palette.border.to_d2d());
+            rt.DrawRoundedRectangle(&sw_rr, brush, 1.0, None);
+
+            for (idx, &(_, hex)) in swatches.iter().enumerate() {
+                let cy = sw_y + 20.0 + (idx as f32) * 28.0;
+                let cx = sw_x + sw_w * 0.5;
+                let dot_rect = mk_rect(cx - 12.0, cy - 12.0, cx + 12.0, cy + 12.0);
+                if idx == active_swatch {
+                    brush.SetColor(&palette.text_primary.to_d2d());
+                    rt.DrawEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: cx, y: cy },
+                            radiusX: 10.5,
+                            radiusY: 10.5,
+                        },
+                        brush,
+                        1.6,
+                        None,
+                    );
+                }
+                brush.SetColor(&Color::from_hex(hex).to_d2d());
+                rt.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: cx, y: cy },
+                        radiusX: 7.5,
+                        radiusY: 7.5,
+                    },
+                    brush,
+                );
+                let act = if is_pen {
+                    UiAction::SelectPenColor(idx)
+                } else {
+                    UiAction::SelectHighlightColor(idx)
+                };
+                self.layout.hit_regions.push(HitRegion {
+                    rect: dot_rect,
+                    action: act,
+                    tooltip: None,
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_thumbnail_drawer(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        palette: &ThemePalette,
+        pdf_color_mode: PdfColorMode,
+        color_tag: u8,
+        win_w: f32,
+        win_h: f32,
+        top_offset: f32,
+    ) {
+        let side = state.settings().sidebar_side;
+        let sb_offset = if state.sidebar_expanded {
+            14.0 + SIDEBAR_W + 10.0
+        } else {
+            14.0
+        };
+        let drawer_w = THUMB_DRAWER_W * state.thumbs_anim;
+        let drawer_x = match side {
+            SidebarSide::Left => sb_offset,
+            SidebarSide::Right => win_w - sb_offset - drawer_w,
+        };
+        let drawer_y = top_offset + 14.0;
+        let drawer_h = (win_h - top_offset - 28.0).max(160.0);
+        let drawer_rect = mk_rect(drawer_x, drawer_y, drawer_x + drawer_w, drawer_y + drawer_h);
+        self.layout.thumb_drawer_rect = drawer_rect;
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: drawer_rect,
+            radiusX: 13.0,
+            radiusY: 13.0,
+        };
+        brush.SetColor(&palette.surface.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+
+        rt.PushAxisAlignedClip(&drawer_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        let header_h = 38.0;
+        let active_idx = state.active_doc;
+        let page_count = state.docs[active_idx].page_count();
+        let doc_id = state.docs[active_idx].id;
+        let rotation = state.docs[active_idx].rotation;
+        let annot_rev = state.docs[active_idx].annot_revision;
+        let cur_page = state.docs[active_idx].current_page_index(win_w, (win_h - top_offset).max(1.0));
+
+        self.draw_str(
+            rt,
+            brush,
+            &format!("Pages ({})", page_count),
+            &self.fmt_body,
+            mk_rect(drawer_x + 14.0, drawer_y + 4.0, drawer_x + drawer_w - 14.0, drawer_y + header_h),
+            palette.text_primary,
+        );
+        brush.SetColor(&palette.border.with_alpha(0.6).to_d2d());
+        rt.DrawLine(
+            D2D_POINT_2F { x: drawer_x + 10.0, y: drawer_y + header_h },
+            D2D_POINT_2F { x: drawer_x + drawer_w - 10.0, y: drawer_y + header_h },
+            brush,
+            1.0,
+            None,
+        );
+
+        let list_top = drawer_y + header_h + 6.0;
+        let list_h = (drawer_h - header_h - 12.0).max(40.0);
+        let total_list_h = (page_count as f32) * THUMB_ITEM_H;
+        let max_scroll = (total_list_h - list_h).max(0.0);
+        state.thumbs_scroll_y = state.thumbs_scroll_y.clamp(0.0, max_scroll);
+
+        // Strict virtualization: ONLY compute and render thumbnails currently scrolled into view
+        let first_vis = ((state.thumbs_scroll_y / THUMB_ITEM_H).floor().max(0.0) as usize)
+            .min(page_count.saturating_sub(1));
+        let vis_slots = ((list_h / THUMB_ITEM_H).ceil() as usize) + 2;
+        let last_vis = (first_vis + vis_slots).min(page_count);
+
+        let list_clip = mk_rect(drawer_x + 2.0, list_top, drawer_x + drawer_w - 2.0, drawer_y + drawer_h - 4.0);
+        rt.PushAxisAlignedClip(&list_clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        for pi in first_vis..last_vis {
+            let item_y = list_top + (pi as f32) * THUMB_ITEM_H - state.thumbs_scroll_y;
+            let card = mk_rect(
+                drawer_x + 14.0,
+                item_y + 4.0,
+                drawer_x + THUMB_DRAWER_W - 14.0,
+                item_y + THUMB_ITEM_H - 6.0,
+            );
+            let is_cur = pi == cur_page;
+            let hovered = rect_contains(card, state.cursor_x, state.cursor_y);
+
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: card,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            };
+            if is_cur || hovered {
+                brush.SetColor(
+                    &(if is_cur {
+                        palette.accent_soft
+                    } else {
+                        palette.surface_hover
+                    })
+                    .to_d2d(),
+                );
+                rt.FillRoundedRectangle(&card_rr, brush);
+            }
+            if is_cur {
+                brush.SetColor(&palette.accent.to_d2d());
+                rt.DrawRoundedRectangle(&card_rr, brush, 1.5, None);
+            }
+
+            // Lazily render thumbnail bitmap into the 4 MB thumb_cache
+            let (pw, ph) = state.docs[active_idx].ensure_page_size(pi);
+            let max_tw = 140.0f32;
+            let max_th = 128.0f32;
+            let sc = (max_tw / pw.max(1.0)).min(max_th / ph.max(1.0));
+            let tw = (pw * sc).round().max(16.0) as u32;
+            let th = (ph * sc).round().max(16.0) as u32;
+
+            let key = CacheKey {
+                doc_id,
+                page_index: pi,
+                width: tw,
+                height: th,
+                tile_x: -1,
+                tile_y: -1,
+                rotation,
+                color_mode_tag: color_tag,
+                annot_revision: annot_rev,
+            };
+
+            let bmp = if let Some(cached) = state.thumb_cache.get(&key) {
+                Some(cached)
+            } else if let Ok(mut bgra) =
+                state.docs[active_idx]
+                    .doc
+                    .render_page_bgra(pi, tw, th, rotation, false)
+            {
+                apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
+                if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tw, th) {
+                    state.thumb_cache.insert(key, uploaded.clone(), tw, th);
+                    Some(uploaded)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let img_x = card.left + ((card.right - card.left) - (tw as f32)) * 0.5;
+            let img_y = card.top + 8.0 + (max_th - (th as f32)) * 0.5;
+            let img_rect = mk_rect(img_x, img_y, img_x + tw as f32, img_y + th as f32);
+
+            if let Some(bitmap) = bmp {
+                rt.DrawBitmap(
+                    &bitmap,
+                    Some(&img_rect),
+                    1.0,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                );
+            } else {
+                brush.SetColor(&palette.surface_elevated.to_d2d());
+                rt.FillRectangle(&img_rect, brush);
+            }
+            brush.SetColor(&palette.border.with_alpha(0.6).to_d2d());
+            rt.DrawRectangle(&img_rect, brush, 1.0, None);
+
+            // Page number label under thumbnail
+            self.draw_str(
+                rt,
+                brush,
+                &format!("{}", pi + 1),
+                &self.fmt_small_center,
+                mk_rect(card.left, card.bottom - 24.0, card.right, card.bottom - 4.0),
+                if is_cur {
+                    palette.accent_hover
+                } else {
+                    palette.text_secondary
+                },
+            );
+
+            self.layout.hit_regions.push(HitRegion {
+                rect: card,
+                action: UiAction::JumpToPage(pi),
+                tooltip: None,
+            });
+        }
+
+        rt.PopAxisAlignedClip();
+        rt.PopAxisAlignedClip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_dynamic_island(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &mut AppState,
+        palette: &ThemePalette,
+        pdf_color_mode: PdfColorMode,
+        win_w: f32,
+        top_offset: f32,
+    ) {
+        let count = state.docs.len();
+        if count <= 1 {
+            return;
+        }
+        let card_w = 148.0;
+        let card_h = 182.0;
+        let gap = 12.0;
+        let pad = 14.0;
+        let max_panel_w = (win_w - 64.0).max(260.0);
+        let desired_w = (count as f32) * card_w + ((count - 1) as f32) * gap + pad * 2.0;
+        let panel_w = desired_w.min(max_panel_w);
+        let panel_h = card_h + pad * 2.0;
+
+        let t = state.island_anim.clamp(0.0, 1.0);
+        let anim_w = 160.0 + (panel_w - 160.0) * t;
+        let anim_h = 26.0 + (panel_h - 26.0) * t;
+        let panel_x = (win_w - anim_w) * 0.5;
+        let panel_y = top_offset + 6.0;
+        let panel_rect = mk_rect(panel_x, panel_y, panel_x + anim_w, panel_y + anim_h);
+        self.layout.island_panel_rect = panel_rect;
+
+        // Soft drop shadow
+        let shadow_rr = D2D1_ROUNDED_RECT {
+            rect: mk_rect(panel_x, panel_y + 6.0, panel_x + anim_w, panel_y + anim_h + 10.0),
+            radiusX: 18.0,
+            radiusY: 18.0,
+        };
+        brush.SetColor(&palette.page_shadow.with_alpha(0.45 * t).to_d2d());
+        rt.FillRoundedRectangle(&shadow_rr, brush);
+
+        let panel_rr = D2D1_ROUNDED_RECT {
+            rect: panel_rect,
+            radiusX: 18.0,
+            radiusY: 18.0,
+        };
+        brush.SetColor(&palette.surface_elevated.with_alpha(0.98 * t).to_d2d());
+        rt.FillRoundedRectangle(&panel_rr, brush);
+        brush.SetColor(&palette.border.with_alpha(t).to_d2d());
+        rt.DrawRoundedRectangle(&panel_rr, brush, 1.2, None);
+
+        if t < 0.35 {
+            return;
+        }
+
+        rt.PushAxisAlignedClip(&panel_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+        let total_cards_w = (count as f32) * card_w + ((count - 1) as f32) * gap;
+        let start_x = panel_x + ((anim_w - total_cards_w) * 0.5).max(pad);
+        let card_y = panel_y + pad;
+
+        for idx in 0..count {
+            let cx = start_x + (idx as f32) * (card_w + gap);
+            let card = mk_rect(cx, card_y, cx + card_w, card_y + card_h);
+            let is_selected = if state.island_ctrl_held {
+                idx == state.island_selected
+            } else {
+                idx == state.active_doc
+            };
+            let hovered = rect_contains(card, state.cursor_x, state.cursor_y);
+
+            let card_rr = D2D1_ROUNDED_RECT {
+                rect: card,
+                radiusX: 11.0,
+                radiusY: 11.0,
+            };
+            let bg = if is_selected {
+                palette.accent_soft
+            } else if hovered {
+                palette.surface_hover
+            } else {
+                palette.surface
+            };
+            brush.SetColor(&bg.with_alpha(t).to_d2d());
+            rt.FillRoundedRectangle(&card_rr, brush);
+
+            if is_selected {
+                brush.SetColor(&palette.accent.with_alpha(t).to_d2d());
+                rt.DrawRoundedRectangle(&card_rr, brush, 2.0, None);
+            } else {
+                brush.SetColor(&palette.border.with_alpha(0.6 * t).to_d2d());
+                rt.DrawRoundedRectangle(&card_rr, brush, 1.0, None);
+            }
+
+            // Lazily render & cache a single tiny ~120x136 thumbnail per open PDF (~65 KB each)
+            if state.docs[idx].switcher_thumb.is_none() && state.docs[idx].page_count() > 0 {
+                let pi = state.docs[idx].current_page_index(win_w, 800.0);
+                let (pw, ph) = state.docs[idx].ensure_page_size(pi);
+                let sc = (116.0 / pw.max(1.0)).min(126.0 / ph.max(1.0));
+                let tw = (pw * sc).round().max(16.0) as u32;
+                let th = (ph * sc).round().max(16.0) as u32;
+                let rot = state.docs[idx].rotation;
+                if let Ok(mut bgra) = state.docs[idx].doc.render_page_bgra(pi, tw, th, rot, false) {
+                    apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
+                    state.docs[idx].switcher_thumb = Self::upload_bitmap(rt, &bgra, tw, th);
+                }
+            }
+
+            if let Some(thumb) = &state.docs[idx].switcher_thumb {
+                let sz = thumb.GetSize();
+                let sc = (116.0 / sz.width.max(1.0)).min(126.0 / sz.height.max(1.0));
+                let dw = sz.width * sc;
+                let dh = sz.height * sc;
+                let ix = cx + (card_w - dw) * 0.5;
+                let iy = card_y + 10.0 + (126.0 - dh) * 0.5;
+                let dst = mk_rect(ix, iy, ix + dw, iy + dh);
+                rt.DrawBitmap(thumb, Some(&dst), t, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, None);
+                brush.SetColor(&palette.border.with_alpha(0.6 * t).to_d2d());
+                rt.DrawRectangle(&dst, brush, 1.0, None);
+            }
+
+            // Filename at the bottom of the card
+            let title = &state.docs[idx].title;
+            self.draw_str(
+                rt,
+                brush,
+                title,
+                &self.fmt_small_center,
+                mk_rect(cx + 8.0, card.bottom - 34.0, card.right - 8.0, card.bottom - 8.0),
+                if is_selected {
+                    palette.text_primary.with_alpha(t)
+                } else {
+                    palette.text_secondary.with_alpha(t)
+                },
+            );
+
+            // Card click action
+            self.layout.hit_regions.push(HitRegion {
+                rect: card,
+                action: UiAction::SwitchDoc(idx),
+                tooltip: None,
+            });
+
+            // Subtle close (×) pill on hover in top-right corner of card
+            let close_btn = mk_rect(card.right - 24.0, card.top + 6.0, card.right - 6.0, card.top + 24.0);
+            if hovered {
+                let c_hov = rect_contains(close_btn, state.cursor_x, state.cursor_y);
+                let c_rr = D2D1_ROUNDED_RECT {
+                    rect: close_btn,
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                };
+                brush.SetColor(
+                    &(if c_hov {
+                        palette.danger
+                    } else {
+                        palette.surface_active
+                    })
+                    .to_d2d(),
+                );
+                rt.FillRoundedRectangle(&c_rr, brush);
+                let bx = (close_btn.left + close_btn.right) * 0.5;
+                let by = (close_btn.top + close_btn.bottom) * 0.5;
+                brush.SetColor(&Color::from_hex(0xFFFFFF).to_d2d());
+                rt.DrawLine(
+                    D2D_POINT_2F { x: bx - 3.5, y: by - 3.5 },
+                    D2D_POINT_2F { x: bx + 3.5, y: by + 3.5 },
+                    brush,
+                    1.3,
+                    None,
+                );
+                rt.DrawLine(
+                    D2D_POINT_2F { x: bx + 3.5, y: by - 3.5 },
+                    D2D_POINT_2F { x: bx - 3.5, y: by + 3.5 },
+                    brush,
+                    1.3,
+                    None,
+                );
+                self.layout.hit_regions.push(HitRegion {
+                    rect: close_btn,
+                    action: UiAction::CloseDoc(idx),
+                    tooltip: None,
+                });
+            }
+        }
+
+        rt.PopAxisAlignedClip();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_search_bar(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        top_offset: f32,
+    ) {
+        let bar_w = 328.0;
+        let bar_h = 40.0;
+        let bar_x = match state.settings().sidebar_side {
+            SidebarSide::Left => win_w - bar_w - 18.0,
+            SidebarSide::Right => 18.0,
+        };
+        let bar_y = top_offset + 14.0;
+        let bar_rect = mk_rect(bar_x, bar_y, bar_x + bar_w, bar_y + bar_h);
+        self.layout.search_bar_rect = bar_rect;
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: bar_rect,
+            radiusX: 11.0,
+            radiusY: 11.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.accent.with_alpha(0.7).to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+
+        // Query text or placeholder
+        let input_r = mk_rect(bar_x + 12.0, bar_y + 4.0, bar_x + 186.0, bar_y + bar_h - 4.0);
+        let (text, col) = if state.search_query.is_empty() {
+            ("Search in PDF…".to_string(), palette.text_muted)
+        } else {
+            (format!("{}|", state.search_query), palette.text_primary)
+        };
+        self.draw_str(rt, brush, &text, &self.fmt_body, input_r, col);
+
+        // Match count
+        let count_str = if let Some(doc) = state.current_doc() {
+            if state.search_query.is_empty() {
+                String::new()
+            } else if doc.search_matches.is_empty() {
+                "0/0".to_string()
+            } else {
+                format!("{}/{}", doc.search_cursor + 1, doc.search_matches.len())
+            }
+        } else {
+            String::new()
+        };
+        self.draw_str(
+            rt,
+            brush,
+            &count_str,
+            &self.fmt_small_right,
+            mk_rect(bar_x + 184.0, bar_y + 4.0, bar_x + 236.0, bar_y + bar_h - 4.0),
+            palette.text_secondary,
+        );
+
+        // Prev / Next / Close buttons
+        let btns = [
+            (mk_rect(bar_x + 242.0, bar_y + 6.0, bar_x + 268.0, bar_y + 34.0), "↑", UiAction::SearchPrev),
+            (mk_rect(bar_x + 270.0, bar_y + 6.0, bar_x + 296.0, bar_y + 34.0), "↓", UiAction::SearchNext),
+            (mk_rect(bar_x + 298.0, bar_y + 6.0, bar_x + 322.0, bar_y + 34.0), "×", UiAction::CloseSearch),
+        ];
+        for (r, lbl, act) in btns {
+            if rect_contains(r, state.cursor_x, state.cursor_y) {
+                brush.SetColor(&palette.surface_hover.to_d2d());
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 6.0,
+                        radiusY: 6.0,
+                    },
+                    brush,
+                );
+            }
+            self.draw_str(rt, brush, lbl, &self.fmt_body_center, r, palette.text_primary);
+            self.layout.hit_regions.push(HitRegion {
+                rect: r,
+                action: act,
+                tooltip: None,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_modal(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        // Dim backdrop
+        let full = mk_rect(0.0, 0.0, win_w, win_h);
+        brush.SetColor(&Color::rgba(0.0, 0.0, 0.0, 0.48).to_d2d());
+        rt.FillRectangle(&full, brush);
+        self.layout.hit_regions.push(HitRegion {
+            rect: full,
+            action: UiAction::CloseModal,
+            tooltip: None,
+        });
+
+        match state.modal {
+            ActiveModal::Settings => self.draw_settings_modal(rt, brush, state, palette, win_w, win_h),
+            ActiveModal::PrintExtract => self.draw_print_modal(rt, brush, state, palette, win_w, win_h),
+            ActiveModal::PageJump => self.draw_page_jump_modal(rt, brush, state, palette, win_w, win_h),
+            ActiveModal::None => {}
+        }
+    }
+
+    unsafe fn draw_settings_modal(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        let mw = 520.0f32.min(win_w - 40.0);
+        let mh = 474.0f32.min(win_h - 40.0);
+        let mx = (win_w - mw) * 0.5;
+        let my = (win_h - mh) * 0.5;
+        let mr = mk_rect(mx, my, mx + mw, my + mh);
+        self.layout.modal_rect = mr;
+
+        // Absorb backdrop clicks inside modal card
+        let rr = D2D1_ROUNDED_RECT {
+            rect: mr,
+            radiusX: 16.0,
+            radiusY: 16.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+
+        // Header
+        self.draw_str(
+            rt,
+            brush,
+            "Settings",
+            &self.fmt_heading,
+            mk_rect(mx + 22.0, my + 18.0, mx + mw - 60.0, my + 44.0),
+            palette.text_primary,
+        );
+        let close_r = mk_rect(mx + mw - 44.0, my + 14.0, mx + mw - 14.0, my + 44.0);
+        if rect_contains(close_r, state.cursor_x, state.cursor_y) {
+            brush.SetColor(&palette.surface_hover.to_d2d());
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: close_r,
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                },
+                brush,
+            );
+        }
+        self.draw_str(rt, brush, "×", &self.fmt_heading, mk_rect(close_r.left + 9.0, close_r.top + 4.0, close_r.right, close_r.bottom), palette.text_secondary);
+        self.layout.hit_regions.push(HitRegion {
+            rect: close_r,
+            action: UiAction::CloseModal,
+            tooltip: None,
+        });
+
+        let mut y = my + 58.0;
+
+        // Section 1: App Theme
+        self.draw_str(
+            rt,
+            brush,
+            "App Theme (Non-OLED Soft Palette)",
+            &self.fmt_small,
+            mk_rect(mx + 22.0, y, mx + mw - 22.0, y + 18.0),
+            palette.text_secondary,
+        );
+        y += 24.0;
+        let btn_w = (mw - 44.0 - 24.0) / 4.0;
+        for (i, &preset) in ThemePreset::ALL.iter().enumerate() {
+            let bx = mx + 22.0 + (i as f32) * (btn_w + 8.0);
+            let r = mk_rect(bx, y, bx + btn_w, y + 34.0);
+            let active = state.settings().theme == preset;
+            self.draw_choice_pill(rt, brush, state, palette, r, preset.label(), active, UiAction::SetTheme(preset));
+        }
+        y += 50.0;
+
+        // Section 2: PDF Page Color Mode
+        self.draw_str(
+            rt,
+            brush,
+            "PDF Page Dark Mode & Paper Theme",
+            &self.fmt_small,
+            mk_rect(mx + 22.0, y, mx + mw - 22.0, y + 18.0),
+            palette.text_secondary,
+        );
+        y += 24.0;
+        let p_btn_w = (mw - 44.0 - 16.0) / 3.0;
+        for (i, &mode) in PdfColorMode::ALL.iter().enumerate() {
+            let col = i % 3;
+            let row = i / 3;
+            let bx = mx + 22.0 + (col as f32) * (p_btn_w + 8.0);
+            let by = y + (row as f32) * 40.0;
+            let r = mk_rect(bx, by, bx + p_btn_w, by + 32.0);
+            let active = state.settings().pdf_color_mode == mode;
+            self.draw_choice_pill(rt, brush, state, palette, r, mode.label(), active, UiAction::SetPdfColorMode(mode));
+        }
+        y += 94.0;
+
+        // Section 3: Floating Sidebar & Reading Behavior
+        self.draw_str(
+            rt,
+            brush,
+            "Floating Sidebar & Navigation",
+            &self.fmt_small,
+            mk_rect(mx + 22.0, y, mx + mw - 22.0, y + 18.0),
+            palette.text_secondary,
+        );
+        y += 24.0;
+        let half_w = (mw - 44.0 - 10.0) * 0.5;
+        let q_w = (half_w - 6.0) * 0.5;
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 22.0, y, mx + 22.0 + q_w, y + 32.0),
+            "Dock Left",
+            state.settings().sidebar_side == SidebarSide::Left,
+            UiAction::SetSidebarSide(SidebarSide::Left),
+        );
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 22.0 + q_w + 6.0, y, mx + 22.0 + half_w, y + 32.0),
+            "Dock Right",
+            state.settings().sidebar_side == SidebarSide::Right,
+            UiAction::SetSidebarSide(SidebarSide::Right),
+        );
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 22.0 + half_w + 10.0, y, mx + mw - 22.0, y + 32.0),
+            if state.settings().sidebar_auto_hide {
+                "Auto-Hide Sidebar: ON"
+            } else {
+                "Auto-Hide Sidebar: OFF"
+            },
+            state.settings().sidebar_auto_hide,
+            UiAction::ToggleAutoHide,
+        );
+        y += 42.0;
+
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 22.0, y, mx + 22.0 + half_w, y + 32.0),
+            if state.settings().smooth_scroll {
+                "Smooth Scrolling: ON"
+            } else {
+                "Smooth Scrolling: OFF"
+            },
+            state.settings().smooth_scroll,
+            UiAction::ToggleSmoothScroll,
+        );
+        y += 50.0;
+
+        // Section 4: Windows Default PDF Handler & File Explorer PDF Icon
+        let is_reg = registry::is_registered();
+        self.draw_str(
+            rt,
+            brush,
+            if is_reg {
+                "Default PDF Handler  ·  File Icon Registered (HKCU)"
+            } else {
+                "Default PDF Handler  ·  Register .pdf Icon (No Admin Needed)"
+            },
+            &self.fmt_small,
+            mk_rect(mx + 22.0, y, mx + mw - 22.0, y + 18.0),
+            palette.text_secondary,
+        );
+        y += 24.0;
+
+        let reg_btn = mk_rect(mx + 22.0, y, mx + mw - 144.0, y + 36.0);
+        let reg_hov = rect_contains(reg_btn, state.cursor_x, state.cursor_y);
+        brush.SetColor(
+            &(if reg_hov {
+                palette.accent_hover
+            } else {
+                palette.accent
+            })
+            .to_d2d(),
+        );
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: reg_btn,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+        );
+        self.draw_str(
+            rt,
+            brush,
+            "Register .pdf Icon & Set as Default",
+            &self.fmt_body_center,
+            reg_btn,
+            Color::from_hex(0xF5F7FA),
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect: reg_btn,
+            action: UiAction::RegisterDefaultApp,
+            tooltip: None,
+        });
+
+        let unreg_btn = mk_rect(mx + mw - 134.0, y, mx + mw - 22.0, y + 36.0);
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            unreg_btn,
+            "Unregister",
+            false,
+            UiAction::UnregisterDefaultApp,
+        );
+    }
+
+    unsafe fn draw_print_modal(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        let mw = 460.0f32.min(win_w - 40.0);
+        let mh = 266.0;
+        let mx = (win_w - mw) * 0.5;
+        let my = (win_h - mh) * 0.5;
+        let mr = mk_rect(mx, my, mx + mw, my + mh);
+        self.layout.modal_rect = mr;
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: mr,
+            radiusX: 16.0,
+            radiusY: 16.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+
+        let total = state.current_doc().map(|d| d.page_count()).unwrap_or(0);
+        self.draw_str(
+            rt,
+            brush,
+            "Print / Save Page Range",
+            &self.fmt_heading,
+            mk_rect(mx + 22.0, my + 18.0, mx + mw - 22.0, my + 44.0),
+            palette.text_primary,
+        );
+        self.draw_str(
+            rt,
+            brush,
+            &format!("Enter pages or ranges (1–{}), e.g. 1-5, 8, 12-20 (blank = All)", total),
+            &self.fmt_small,
+            mk_rect(mx + 22.0, my + 52.0, mx + mw - 22.0, my + 72.0),
+            palette.text_secondary,
+        );
+
+        // Input box
+        let inp = mk_rect(mx + 22.0, my + 80.0, mx + mw - 22.0, my + 118.0);
+        brush.SetColor(&palette.canvas_bg.to_d2d());
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: inp,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+        );
+        brush.SetColor(&palette.accent.to_d2d());
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: inp,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+            1.4,
+            None,
+        );
+        let range_disp = if state.print_range_buf.is_empty() {
+            "All pages|".to_string()
+        } else {
+            format!("{}|", state.print_range_buf)
+        };
+        self.draw_str(
+            rt,
+            brush,
+            &range_disp,
+            &self.fmt_body,
+            mk_rect(inp.left + 12.0, inp.top, inp.right - 12.0, inp.bottom),
+            if state.print_range_buf.is_empty() {
+                palette.text_muted
+            } else {
+                palette.text_primary
+            },
+        );
+
+        // Quick preset pills
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 22.0, my + 130.0, mx + 126.0, my + 160.0),
+            "All Pages",
+            state.print_range_buf.is_empty(),
+            UiAction::PrintRangeAll,
+        );
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            mk_rect(mx + 134.0, my + 130.0, mx + 256.0, my + 160.0),
+            "Current Page",
+            false,
+            UiAction::PrintRangeCurrent,
+        );
+
+        // Primary action: Save selected pages directly to a new PDF file
+        let save_btn = mk_rect(mx + 22.0, my + 196.0, mx + mw * 0.5 + 18.0, my + 236.0);
+        let sh = rect_contains(save_btn, state.cursor_x, state.cursor_y);
+        brush.SetColor(&(if sh { palette.accent_hover } else { palette.accent }).to_d2d());
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: save_btn,
+                radiusX: 10.0,
+                radiusY: 10.0,
+            },
+            brush,
+        );
+        self.draw_str(
+            rt,
+            brush,
+            "Save as New PDF…",
+            &self.fmt_body_center,
+            save_btn,
+            Color::from_hex(0xF5F7FA),
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect: save_btn,
+            action: UiAction::ExtractRangeToPdf,
+            tooltip: None,
+        });
+
+        // Secondary action: Print to Windows printer
+        let prt_btn = mk_rect(mx + mw * 0.5 + 28.0, my + 196.0, mx + mw - 22.0, my + 236.0);
+        self.draw_choice_pill(
+            rt,
+            brush,
+            state,
+            palette,
+            prt_btn,
+            "Print to Printer…",
+            false,
+            UiAction::PrintToPhysicalPrinter,
+        );
+    }
+
+    unsafe fn draw_page_jump_modal(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        let mw = 310.0;
+        let mh = 158.0;
+        let mx = (win_w - mw) * 0.5;
+        let my = (win_h - mh) * 0.5;
+        let mr = mk_rect(mx, my, mx + mw, my + mh);
+        self.layout.modal_rect = mr;
+
+        let rr = D2D1_ROUNDED_RECT {
+            rect: mr,
+            radiusX: 15.0,
+            radiusY: 15.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+
+        let total = state.current_doc().map(|d| d.page_count()).unwrap_or(0);
+        self.draw_str(
+            rt,
+            brush,
+            &format!("Jump to Page (1 – {})", total),
+            &self.fmt_body,
+            mk_rect(mx + 20.0, my + 16.0, mx + mw - 20.0, my + 38.0),
+            palette.text_primary,
+        );
+
+        let inp = mk_rect(mx + 20.0, my + 48.0, mx + mw - 20.0, my + 86.0);
+        brush.SetColor(&palette.canvas_bg.to_d2d());
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: inp,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+        );
+        brush.SetColor(&palette.accent.to_d2d());
+        rt.DrawRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: inp,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+            1.4,
+            None,
+        );
+        self.draw_str(
+            rt,
+            brush,
+            &format!("{}|", state.page_jump_buf),
+            &self.fmt_mono,
+            inp,
+            palette.text_primary,
+        );
+
+        let go_btn = mk_rect(mx + mw - 108.0, my + 104.0, mx + mw - 20.0, my + 138.0);
+        brush.SetColor(&palette.accent.to_d2d());
+        rt.FillRoundedRectangle(
+            &D2D1_ROUNDED_RECT {
+                rect: go_btn,
+                radiusX: 9.0,
+                radiusY: 9.0,
+            },
+            brush,
+        );
+        self.draw_str(rt, brush, "Go", &self.fmt_body_center, go_btn, Color::from_hex(0xF5F7FA));
+        self.layout.hit_regions.push(HitRegion {
+            rect: go_btn,
+            action: UiAction::ConfirmPageJump,
+            tooltip: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_choice_pill(
+        &mut self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        rect: D2D_RECT_F,
+        label: &str,
+        active: bool,
+        action: UiAction,
+    ) {
+        let hovered = rect_contains(rect, state.cursor_x, state.cursor_y);
+        let rr = D2D1_ROUNDED_RECT {
+            rect,
+            radiusX: 8.0,
+            radiusY: 8.0,
+        };
+        let fill = if active {
+            palette.accent_soft
+        } else if hovered {
+            palette.surface_hover
+        } else {
+            palette.surface
+        };
+        brush.SetColor(&fill.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(
+            &(if active {
+                palette.accent
+            } else {
+                palette.border
+            })
+            .to_d2d(),
+        );
+        rt.DrawRoundedRectangle(&rr, brush, if active { 1.4 } else { 1.0 }, None);
+
+        self.draw_str(
+            rt,
+            brush,
+            label,
+            &self.fmt_small_center,
+            rect,
+            if active {
+                palette.text_primary
+            } else {
+                palette.text_secondary
+            },
+        );
+        self.layout.hit_regions.push(HitRegion {
+            rect,
+            action,
+            tooltip: None,
+        });
+    }
+
+    unsafe fn draw_tooltip(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        state: &AppState,
+        palette: &ThemePalette,
+        anchor: D2D_RECT_F,
+        text: &str,
+        win_w: f32,
+    ) {
+        let tw = (text.len() as f32 * 6.8 + 20.0).clamp(64.0, 220.0);
+        let th = 26.0;
+        let cy = (anchor.top + anchor.bottom) * 0.5;
+        let x = match state.settings().sidebar_side {
+            SidebarSide::Left => (anchor.right + 12.0).min(win_w - tw - 10.0),
+            SidebarSide::Right => (anchor.left - tw - 12.0).max(10.0),
+        };
+        let r = mk_rect(x, cy - th * 0.5, x + tw, cy + th * 0.5);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: 7.0,
+            radiusY: 7.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+        self.draw_str(rt, brush, text, &self.fmt_small_center, r, palette.text_primary);
+    }
+
+    unsafe fn draw_toast(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        palette: &ThemePalette,
+        msg: &str,
+        win_w: f32,
+        win_h: f32,
+    ) {
+        let tw = (msg.len() as f32 * 7.2 + 34.0).clamp(130.0, 440.0);
+        let th = 34.0;
+        let r = mk_rect((win_w - tw) * 0.5, win_h - th - 22.0, (win_w + tw) * 0.5, win_h - 22.0);
+        let rr = D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: 10.0,
+            radiusY: 10.0,
+        };
+        brush.SetColor(&palette.surface_elevated.to_d2d());
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&palette.accent.with_alpha(0.8).to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+        self.draw_str(rt, brush, msg, &self.fmt_small_center, r, palette.text_primary);
+    }
+
+    unsafe fn draw_str(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        text: &str,
+        fmt: &IDWriteTextFormat,
+        rect: D2D_RECT_F,
+        color: Color,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        brush.SetColor(&color.to_d2d());
+        rt.DrawText(
+            &wide,
+            fmt,
+            &rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
+    /// Crisp procedural vector icons for the floating sidebar (zero external font/image dependencies).
+    unsafe fn draw_sidebar_icon(
+        &self,
+        rt: &ID2D1HwndRenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        rect: D2D_RECT_F,
+        icon: SidebarIcon,
+        color: Color,
+    ) {
+        let cx = (rect.left + rect.right) * 0.5;
+        let cy = (rect.top + rect.bottom) * 0.5;
+        brush.SetColor(&color.to_d2d());
+        let st = Some(&self.round_stroke);
+        let pt = |x: f32, y: f32| D2D_POINT_2F { x, y };
+
+        match icon {
+            SidebarIcon::CollapseLeft => {
+                rt.DrawLine(pt(cx + 2.0, cy - 5.0), pt(cx - 3.0, cy), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 3.0, cy), pt(cx + 2.0, cy + 5.0), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 6.0, cy - 5.5), pt(cx - 6.0, cy + 5.5), brush, 1.5, st);
+            }
+            SidebarIcon::CollapseRight => {
+                rt.DrawLine(pt(cx - 2.0, cy - 5.0), pt(cx + 3.0, cy), brush, 1.6, st);
+                rt.DrawLine(pt(cx + 3.0, cy), pt(cx - 2.0, cy + 5.0), brush, 1.6, st);
+                rt.DrawLine(pt(cx + 6.0, cy - 5.5), pt(cx + 6.0, cy + 5.5), brush, 1.5, st);
+            }
+            SidebarIcon::Open => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mk_rect(cx - 7.0, cy - 5.0, cx + 7.0, cy + 6.0),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    brush,
+                    1.4,
+                    st,
+                );
+                rt.DrawLine(pt(cx - 7.0, cy - 2.0), pt(cx - 1.0, cy - 2.0), brush, 1.4, st);
+                rt.DrawLine(pt(cx - 1.0, cy - 2.0), pt(cx + 1.0, cy - 5.0), brush, 1.4, st);
+            }
+            SidebarIcon::Thumbnails => {
+                for (dx, dy) in [(-5.5, -5.5), (1.0, -5.5), (-5.5, 1.0), (1.0, 1.0)] {
+                    rt.DrawRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: mk_rect(cx + dx, cy + dy, cx + dx + 4.5, cy + dy + 4.5),
+                            radiusX: 1.0,
+                            radiusY: 1.0,
+                        },
+                        brush,
+                        1.3,
+                        None,
+                    );
+                }
+            }
+            SidebarIcon::CursorText => {
+                rt.DrawLine(pt(cx, cy - 6.5), pt(cx, cy + 6.5), brush, 1.5, st);
+                rt.DrawLine(pt(cx - 3.5, cy - 6.5), pt(cx + 3.5, cy - 6.5), brush, 1.5, st);
+                rt.DrawLine(pt(cx - 3.5, cy + 6.5), pt(cx + 3.5, cy + 6.5), brush, 1.5, st);
+            }
+            SidebarIcon::TextHighlight => {
+                rt.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mk_rect(cx - 7.0, cy - 3.0, cx + 7.0, cy + 4.0),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    brush,
+                );
+                rt.DrawLine(pt(cx - 5.0, cy + 6.5), pt(cx + 5.0, cy + 6.5), brush, 1.6, st);
+            }
+            SidebarIcon::FreehandHighlight => {
+                rt.DrawLine(pt(cx - 6.0, cy + 4.0), pt(cx - 1.0, cy - 3.0), brush, 3.0, st);
+                rt.DrawLine(pt(cx - 1.0, cy - 3.0), pt(cx + 3.0, cy + 1.0), brush, 3.0, st);
+                rt.DrawLine(pt(cx + 3.0, cy + 1.0), pt(cx + 6.5, cy - 4.0), brush, 3.0, st);
+            }
+            SidebarIcon::Pen => {
+                rt.DrawLine(pt(cx - 5.5, cy + 5.5), pt(cx + 5.5, cy - 5.5), brush, 1.8, st);
+                rt.DrawLine(pt(cx - 5.5, cy + 5.5), pt(cx - 2.0, cy + 5.5), brush, 1.5, st);
+                rt.DrawLine(pt(cx + 2.5, cy - 5.5), pt(cx + 5.5, cy - 2.5), brush, 1.5, st);
+            }
+            SidebarIcon::Eraser => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mk_rect(cx - 6.5, cy - 4.0, cx + 6.5, cy + 4.0),
+                        radiusX: 2.0,
+                        radiusY: 2.0,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(pt(cx - 1.0, cy - 4.0), pt(cx - 1.0, cy + 4.0), brush, 1.4, None);
+                rt.DrawLine(pt(cx - 6.0, cy + 6.5), pt(cx + 6.0, cy + 6.5), brush, 1.3, st);
+            }
+            SidebarIcon::Ocr => {
+                self.draw_str(rt, brush, "OCR", &self.fmt_small_center, rect, color);
+            }
+            SidebarIcon::ZoomIn => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx - 1.5, cy - 1.5),
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(pt(cx + 2.5, cy + 2.5), pt(cx + 6.5, cy + 6.5), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 4.0, cy - 1.5), pt(cx + 1.0, cy - 1.5), brush, 1.3, st);
+                rt.DrawLine(pt(cx - 1.5, cy - 4.0), pt(cx - 1.5, cy + 1.0), brush, 1.3, st);
+            }
+            SidebarIcon::ZoomOut => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx - 1.5, cy - 1.5),
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(pt(cx + 2.5, cy + 2.5), pt(cx + 6.5, cy + 6.5), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 4.0, cy - 1.5), pt(cx + 1.0, cy - 1.5), brush, 1.3, st);
+            }
+            SidebarIcon::FitMode => {
+                rt.DrawLine(pt(cx - 6.5, cy), pt(cx + 6.5, cy), brush, 1.4, st);
+                rt.DrawLine(pt(cx - 6.5, cy), pt(cx - 3.5, cy - 3.0), brush, 1.4, st);
+                rt.DrawLine(pt(cx - 6.5, cy), pt(cx - 3.5, cy + 3.0), brush, 1.4, st);
+                rt.DrawLine(pt(cx + 6.5, cy), pt(cx + 3.5, cy - 3.0), brush, 1.4, st);
+                rt.DrawLine(pt(cx + 6.5, cy), pt(cx + 3.5, cy + 3.0), brush, 1.4, st);
+            }
+            SidebarIcon::TwoPage => {
+                rt.DrawRectangle(&mk_rect(cx - 7.0, cy - 5.5, cx - 1.0, cy + 5.5), brush, 1.3, None);
+                rt.DrawRectangle(&mk_rect(cx + 1.0, cy - 5.5, cx + 7.0, cy + 5.5), brush, 1.3, None);
+            }
+            SidebarIcon::Rotate => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx, cy),
+                        radiusX: 5.5,
+                        radiusY: 5.5,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawLine(pt(cx + 3.0, cy - 6.5), pt(cx + 6.5, cy - 3.0), brush, 1.5, st);
+                rt.DrawLine(pt(cx + 6.5, cy - 3.0), pt(cx + 2.5, cy - 2.0), brush, 1.5, st);
+            }
+            SidebarIcon::Search => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx - 1.5, cy - 1.5),
+                        radiusX: 5.2,
+                        radiusY: 5.2,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawLine(pt(cx + 2.2, cy + 2.2), pt(cx + 6.5, cy + 6.5), brush, 1.7, st);
+            }
+            SidebarIcon::Print => {
+                rt.DrawRectangle(&mk_rect(cx - 4.5, cy - 6.5, cx + 4.5, cy - 2.0), brush, 1.3, None);
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mk_rect(cx - 7.0, cy - 2.0, cx + 7.0, cy + 4.0),
+                        radiusX: 1.5,
+                        radiusY: 1.5,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+                rt.DrawRectangle(&mk_rect(cx - 4.0, cy + 1.5, cx + 4.0, cy + 6.5), brush, 1.3, None);
+            }
+            SidebarIcon::Save => {
+                rt.DrawRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: mk_rect(cx - 6.0, cy - 6.0, cx + 6.0, cy + 6.0),
+                        radiusX: 1.8,
+                        radiusY: 1.8,
+                    },
+                    brush,
+                    1.4,
+                    None,
+                );
+                rt.DrawRectangle(&mk_rect(cx - 3.0, cy - 6.0, cx + 2.5, cy - 1.5), brush, 1.2, None);
+                rt.DrawRectangle(&mk_rect(cx - 3.5, cy + 1.5, cx + 3.5, cy + 6.0), brush, 1.2, None);
+            }
+            SidebarIcon::Fullscreen => {
+                let d = 6.0;
+                let a = 3.0;
+                // 4 corners
+                rt.DrawLine(pt(cx - d, cy - d), pt(cx - a, cy - d), brush, 1.5, st);
+                rt.DrawLine(pt(cx - d, cy - d), pt(cx - d, cy - a), brush, 1.5, st);
+                rt.DrawLine(pt(cx + d, cy - d), pt(cx + a, cy - d), brush, 1.5, st);
+                rt.DrawLine(pt(cx + d, cy - d), pt(cx + d, cy - a), brush, 1.5, st);
+                rt.DrawLine(pt(cx - d, cy + d), pt(cx - a, cy + d), brush, 1.5, st);
+                rt.DrawLine(pt(cx - d, cy + d), pt(cx - d, cy + a), brush, 1.5, st);
+                rt.DrawLine(pt(cx + d, cy + d), pt(cx + a, cy + d), brush, 1.5, st);
+                rt.DrawLine(pt(cx + d, cy + d), pt(cx + d, cy + a), brush, 1.5, st);
+            }
+            SidebarIcon::Settings => {
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx, cy),
+                        radiusX: 3.0,
+                        radiusY: 3.0,
+                    },
+                    brush,
+                    1.5,
+                    None,
+                );
+                rt.DrawEllipse(
+                    &D2D1_ELLIPSE {
+                        point: pt(cx, cy),
+                        radiusX: 6.2,
+                        radiusY: 6.2,
+                    },
+                    brush,
+                    1.3,
+                    None,
+                );
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SidebarIcon {
+    CollapseLeft,
+    CollapseRight,
+    Open,
+    Thumbnails,
+    CursorText,
+    TextHighlight,
+    FreehandHighlight,
+    Pen,
+    Eraser,
+    Ocr,
+    ZoomIn,
+    ZoomOut,
+    FitMode,
+    TwoPage,
+    Rotate,
+    Search,
+    Print,
+    Save,
+    Fullscreen,
+    Settings,
+}
+
+fn norm_to_screen(nr: NormRect, sx: f32, sy: f32, w: f32, h: f32) -> D2D_RECT_F {
+    mk_rect(
+        sx + nr.x0.min(nr.x1) * w,
+        sy + nr.y0.min(nr.y1) * h,
+        sx + nr.x0.max(nr.x1) * w,
+        sy + nr.y0.max(nr.y1) * h,
+    )
+}
+
+fn unrot_pt_to_screen(
+    ux: f32,
+    uy: f32,
+    rotation: u8,
+    sx: f32,
+    sy: f32,
+    w: f32,
+    h: f32,
+) -> D2D_POINT_2F {
+    let (rx, ry) = match rotation % 4 {
+        0 => (ux, uy),
+        1 => (1.0 - uy, ux),
+        2 => (1.0 - ux, 1.0 - uy),
+        _ => (uy, 1.0 - ux),
+    };
+    D2D_POINT_2F {
+        x: sx + rx * w,
+        y: sy + ry * h,
+    }
+}
