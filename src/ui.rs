@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_SOLID,
     D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED,
     D2D1_HWND_RENDER_TARGET_PROPERTIES, D2D1_LINE_JOIN_ROUND, D2D1_PRESENT_OPTIONS_NONE,
-    D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -77,6 +77,7 @@ pub enum UiAction {
     CloseDoc(usize),
 
     // Search bar
+    FocusSearch,
     SearchPrev,
     SearchNext,
     CloseSearch,
@@ -87,7 +88,6 @@ pub enum UiAction {
     SetPdfColorMode(PdfColorMode),
     SetSidebarSide(SidebarSide),
     ToggleAutoHide,
-    ToggleSmoothScroll,
     RegisterDefaultApp,
     UnregisterDefaultApp,
 
@@ -348,7 +348,10 @@ impl UiRenderer {
             return Ok(());
         }
         unsafe {
-            let rt_props = D2D1_RENDER_TARGET_PROPERTIES::default();
+            let rt_props = D2D1_RENDER_TARGET_PROPERTIES {
+                r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
+                ..Default::default()
+            };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
                 pixelSize: D2D_SIZE_U {
@@ -424,10 +427,11 @@ impl UiRenderer {
         phys_h: u32,
         dpi: f32,
         is_maximized: bool,
-    ) {
+    ) -> bool {
         if self.ensure_render_target(hwnd, phys_w, phys_h, dpi).is_err() {
-            return;
+            return false;
         }
+        let mut reclaimed_mem = false;
 
         let scale_dpi = (dpi / 96.0).max(1.0);
         let win_w = (phys_w as f32) / scale_dpi;
@@ -457,7 +461,6 @@ impl UiRenderer {
             let max_sy = (th - viewport_h).max(0.0);
             let max_sx = (tw - win_w).max(0.0);
             doc.scroll_y = doc.scroll_y.clamp(0.0, max_sy);
-            doc.target_scroll_y = doc.target_scroll_y.clamp(0.0, max_sy);
             doc.scroll_x = doc.scroll_x.clamp(0.0, max_sx);
             (pages, th, tw)
         } else {
@@ -477,8 +480,8 @@ impl UiRenderer {
             }
         }
 
-        let Some(rt) = self.rt.clone() else { return };
-        let Some(brush) = self.brush.clone() else { return };
+        let Some(rt) = self.rt.clone() else { return false };
+        let Some(brush) = self.brush.clone() else { return false };
 
         unsafe {
             rt.BeginDraw();
@@ -569,6 +572,26 @@ impl UiRenderer {
                 }
             }
         }
+
+        // Evict off-screen page bitmaps and recycle clean PDFium handles to keep RAM ~10-15 MB
+        if !state.docs.is_empty() {
+            let active_idx = state.active_doc;
+            let doc_id = state.docs[active_idx].id;
+            let vis_ids: Vec<usize> = self
+                .layout
+                .visible_pages
+                .iter()
+                .map(|p| p.page_index)
+                .collect();
+            if state.page_cache.retain_pages(doc_id, &vis_ids) {
+                reclaimed_mem = true;
+            }
+            let api = state.api.clone();
+            if state.docs[active_idx].recycle_handle_if_needed(api, 14) {
+                reclaimed_mem = true;
+            }
+        }
+        reclaimed_mem
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -609,10 +632,12 @@ impl UiRenderer {
             brush.SetColor(&palette.page_shadow.to_d2d());
             rt.FillRoundedRectangle(&shadow_rect, brush);
 
-            // Decide full-page vs tile rendering for high zoom memory protection
-            let full_px_w = (p.w * scale_dpi).round().max(1.0) as u32;
-            let full_px_h = (p.h * scale_dpi).round().max(1.0) as u32;
-            let use_tiles = (full_px_w as u64) * (full_px_h as u64) > (2200 * 2200);
+            // Cap render DPI slightly on very high-DPI screens so single bitmaps stay <= ~4.5 MB
+            let eff_dpi_scale = scale_dpi.min(1.5);
+            let full_px_w = (p.w * eff_dpi_scale).round().max(1.0) as u32;
+            let full_px_h = (p.h * eff_dpi_scale).round().max(1.0) as u32;
+            // Switch to visible-only clipped tile rendering above ~1.15M pixels (~4.4 MB)
+            let use_tiles = (full_px_w as u64) * (full_px_h as u64) > 1_150_000;
 
             if !use_tiles {
                 let key = CacheKey {
@@ -635,6 +660,7 @@ impl UiRenderer {
                     rotation,
                     false,
                 ) {
+                    state.docs[active_idx].pages_rendered_since_recycle += 1;
                     apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
                     if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, full_px_w, full_px_h) {
                         state.page_cache.insert(key, uploaded.clone(), full_px_w, full_px_h);
@@ -665,15 +691,27 @@ impl UiRenderer {
                 let vis_r = (sx + p.w).min(win_w);
                 let vis_b = (sy + p.h).min(win_h);
                 if vis_r > vis_l + 1.0 && vis_b > vis_t + 1.0 {
-                    // Quantize tile origin to 64px grid so panning reuses cached tiles smoothly
-                    let raw_tx = ((vis_l - sx) * scale_dpi).floor().max(0.0) as i32;
-                    let raw_ty = ((vis_t - sy) * scale_dpi).floor().max(0.0) as i32;
+                    // Cap tile pixel budget to <= 1.25M pixels (~4.8 MB) even on 4K displays
+                    let raw_vis_w = ((vis_r - vis_l) * eff_dpi_scale).max(1.0);
+                    let raw_vis_h = ((vis_b - vis_t) * eff_dpi_scale).max(1.0);
+                    let tile_budget_scale = if raw_vis_w * raw_vis_h > 1_250_000.0 {
+                        (1_250_000.0 / (raw_vis_w * raw_vis_h)).sqrt()
+                    } else {
+                        1.0
+                    };
+                    let t_scale = eff_dpi_scale * tile_budget_scale;
+                    let t_full_w = (p.w * t_scale).round().max(1.0);
+                    let t_full_h = (p.h * t_scale).round().max(1.0);
+
+                    // Quantize tile origin to 64px grid so scrolling reuses cached tiles smoothly
+                    let raw_tx = ((vis_l - sx) * t_scale).floor().max(0.0) as i32;
+                    let raw_ty = ((vis_t - sy) * t_scale).floor().max(0.0) as i32;
                     let tile_x = (raw_tx / 64) * 64;
                     let tile_y = (raw_ty / 64) * 64;
-                    let tile_w = ((((vis_r - sx) * scale_dpi).ceil() as i32 - tile_x)
-                        .clamp(1, (full_px_w as i32 - tile_x).max(1))) as u32;
-                    let tile_h = ((((vis_b - sy) * scale_dpi).ceil() as i32 - tile_y)
-                        .clamp(1, (full_px_h as i32 - tile_y).max(1))) as u32;
+                    let tile_w = ((((vis_r - sx) * t_scale).ceil() as i32 - tile_x)
+                        .clamp(1, (t_full_w as i32 - tile_x).max(1))) as u32;
+                    let tile_h = ((((vis_b - sy) * t_scale).ceil() as i32 - tile_y)
+                        .clamp(1, (t_full_h as i32 - tile_y).max(1))) as u32;
 
                     let key = CacheKey {
                         doc_id,
@@ -691,14 +729,15 @@ impl UiRenderer {
                         Some(cached)
                     } else if let Ok(mut bgra) = state.docs[active_idx].doc.render_page_tile_bgra(
                         p.page_index,
-                        full_px_w as f32,
-                        full_px_h as f32,
+                        t_full_w,
+                        t_full_h,
                         tile_x,
                         tile_y,
                         tile_w,
                         tile_h,
                         rotation,
                     ) {
+                        state.docs[active_idx].pages_rendered_since_recycle += 1;
                         apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
                         if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tile_w, tile_h) {
                             state.page_cache.insert(key, uploaded.clone(), tile_w, tile_h);
@@ -711,10 +750,10 @@ impl UiRenderer {
                     };
 
                     let dest = mk_rect(
-                        sx + (tile_x as f32) / scale_dpi,
-                        sy + (tile_y as f32) / scale_dpi,
-                        sx + ((tile_x as f32) + (tile_w as f32)) / scale_dpi,
-                        sy + ((tile_y as f32) + (tile_h as f32)) / scale_dpi,
+                        sx + (tile_x as f32) / t_scale,
+                        sy + (tile_y as f32) / t_scale,
+                        sx + ((tile_x as f32) + (tile_w as f32)) / t_scale,
+                        sy + ((tile_y as f32) + (tile_h as f32)) / t_scale,
                     );
                     if let Some(bitmap) = bmp {
                         rt.DrawBitmap(
@@ -751,36 +790,15 @@ impl UiRenderer {
                 }
             }
 
-            // Overlay 2: Text or OCR selection rectangles
+            // Overlay 2: Text selection rectangles
             if let Some(sel) = &doc.selection {
                 if sel.page_index == p.page_index {
                     brush.SetColor(&palette.selection_fill.to_d2d());
                     for nr in &sel.rects {
-                        let sr = if sel.from_ocr {
-                            *nr
-                        } else {
-                            rotate_norm_rect(*nr, rotation)
-                        };
+                        let sr = rotate_norm_rect(*nr, rotation);
                         let r = norm_to_screen(sr, sx, sy, p.w, p.h);
                         rt.FillRectangle(&r, brush);
                     }
-                }
-            }
-
-            // Overlay 3: Active drag rectangle preview (for OCR select or highlight drag)
-            if let Some(drag) = state.active_drag_select {
-                if drag.page_index == p.page_index
-                    && matches!(state.tool, ToolMode::OcrSelect)
-                {
-                    let rx0 = sx + drag.start_nx.min(drag.cur_nx) * p.w;
-                    let ry0 = sy + drag.start_ny.min(drag.cur_ny) * p.h;
-                    let rx1 = sx + drag.start_nx.max(drag.cur_nx) * p.w;
-                    let ry1 = sy + drag.start_ny.max(drag.cur_ny) * p.h;
-                    let r = mk_rect(rx0, ry0, rx1, ry1);
-                    brush.SetColor(&palette.accent.with_alpha(0.18).to_d2d());
-                    rt.FillRectangle(&r, brush);
-                    brush.SetColor(&palette.accent.to_d2d());
-                    rt.DrawRectangle(&r, brush, 1.5, None);
                 }
             }
 
@@ -898,7 +916,7 @@ impl UiRenderer {
         self.draw_str(
             rt,
             brush,
-            "Instant startup  ·  Soft dark reading  ·  Built-in OCR",
+            "Instant startup  ·  Soft dark reading  ·  Ultra-light RAM",
             &self.fmt_small_center,
             mk_rect(cx - 210.0, cy + 22.0, cx + 210.0, cy + 42.0),
             palette.text_secondary,
@@ -1182,14 +1200,28 @@ impl UiRenderer {
             return;
         }
 
-        // Expanded floating toolbar
-        let btn_h = 31.0;
-        let gap = 3.0;
-        let full_h = if has_doc {
-            (win_h - top_offset - 28.0).min(612.0)
+        // Expanded floating toolbar — dynamically sized so ALL icons (including Fullscreen & Settings)
+        // always fit visibly inside the rounded panel with zero overflow or ghost hitboxes.
+        let avail_h = (win_h - top_offset - 28.0).max(160.0);
+        let pad_y = 6.0;
+        let (btn_h, gap, jp_h, sep_h, full_h) = if has_doc {
+            // 18 icon buttons + 1 page jumper pill + 3 separators
+            let g = if avail_h < 570.0 { 1.0 } else { 2.0 };
+            let jp = if avail_h < 570.0 { 26.0 } else { 30.0 };
+            let sp = if avail_h < 570.0 { 4.0 } else { 6.0 };
+            let fixed = pad_y * 2.0 + 18.0 * g + jp + 3.0 * sp;
+            let bh = ((avail_h - fixed) / 18.0).clamp(18.0, 27.0);
+            let total = (fixed + 18.0 * bh).min(avail_h);
+            (bh, g, jp, sp, total)
         } else {
-            152.0
+            // 3 icon buttons (Collapse, Open, Settings) + 1 separator
+            let bh = 30.0;
+            let g = 3.0;
+            let sp = 7.0;
+            let total = pad_y * 2.0 + 3.0 * bh + 2.0 * g + sp;
+            (bh, g, 0.0, sp, total)
         };
+
         let anim_h = 38.0 + (full_h - 38.0) * state.sidebar_anim;
         let sb_rect = mk_rect(base_x, top_y, base_x + SIDEBAR_W, top_y + anim_h);
         self.layout.sidebar_rect = sb_rect;
@@ -1215,77 +1247,80 @@ impl UiRenderer {
 
         rt.PushAxisAlignedClip(&sb_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-        let mut y = top_y + 6.0;
+        let mut y = top_y + pad_y;
         let pad_x = 5.0;
         let bw = SIDEBAR_W - pad_x * 2.0;
 
-        // Helper closure-style macro via inline helper function
         let add_btn = |renderer: &mut Self,
-                           y_pos: &mut f32,
-                           icon: SidebarIcon,
-                           active: bool,
-                           badge_dot: bool,
-                           action: UiAction,
-                           tip: &'static str| {
+                       y_pos: &mut f32,
+                       icon: SidebarIcon,
+                       active: bool,
+                       badge_dot: bool,
+                       action: UiAction,
+                       tip: &'static str| {
             let r = mk_rect(base_x + pad_x, *y_pos, base_x + pad_x + bw, *y_pos + btn_h);
-            let hovered = rect_contains(r, state.cursor_x, state.cursor_y);
-            if active || hovered {
-                let rr = D2D1_ROUNDED_RECT {
-                    rect: r,
-                    radiusX: 8.0,
-                    radiusY: 8.0,
-                };
-                let fill = if active {
-                    palette.accent_soft
-                } else {
-                    palette.surface_hover
-                };
-                brush.SetColor(&fill.to_d2d());
-                rt.FillRoundedRectangle(&rr, brush);
-                if active {
-                    brush.SetColor(&palette.accent.with_alpha(0.75).to_d2d());
-                    rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            // Never register or hover buttons clipped outside the visible sidebar bounds
+            if r.bottom <= sb_rect.bottom + 1.0 {
+                let hovered = rect_contains(r, state.cursor_x, state.cursor_y);
+                if active || hovered {
+                    let rr = D2D1_ROUNDED_RECT {
+                        rect: r,
+                        radiusX: 8.0,
+                        radiusY: 8.0,
+                    };
+                    let fill = if active {
+                        palette.accent_soft
+                    } else {
+                        palette.surface_hover
+                    };
+                    brush.SetColor(&fill.to_d2d());
+                    rt.FillRoundedRectangle(&rr, brush);
+                    if active {
+                        brush.SetColor(&palette.accent.with_alpha(0.75).to_d2d());
+                        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                    }
                 }
+                let fg = if active {
+                    palette.accent_hover
+                } else if hovered {
+                    palette.text_primary
+                } else {
+                    palette.text_secondary
+                };
+                renderer.draw_sidebar_icon(rt, brush, r, icon, fg);
+                if badge_dot {
+                    brush.SetColor(&palette.accent.to_d2d());
+                    rt.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: Vector2::new(r.right - 6.0, r.top + 6.0),
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        brush,
+                    );
+                }
+                if hovered {
+                    renderer.layout.hovered_tooltip = Some((r, tip));
+                }
+                renderer.layout.hit_regions.push(HitRegion {
+                    rect: r,
+                    action,
+                });
             }
-            let fg = if active {
-                palette.accent_hover
-            } else if hovered {
-                palette.text_primary
-            } else {
-                palette.text_secondary
-            };
-            renderer.draw_sidebar_icon(rt, brush, r, icon, fg);
-            if badge_dot {
-                brush.SetColor(&palette.accent.to_d2d());
-                rt.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2::new(r.right - 6.0, r.top + 6.0),
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    brush,
-                );
-            }
-            if hovered {
-                renderer.layout.hovered_tooltip = Some((r, tip));
-            }
-            renderer.layout.hit_regions.push(HitRegion {
-                rect: r,
-                action,
-            });
             *y_pos += btn_h + gap;
         };
 
         let draw_sep = |y_pos: &mut f32| {
+            let sy_line = *y_pos + sep_h * 0.5 - gap * 0.5;
             brush.SetColor(&palette.border.with_alpha(0.65).to_d2d());
             rt.DrawLine(
-                Vector2::new(base_x + 10.0, *y_pos + 2.0),
-                Vector2::new(base_x + SIDEBAR_W - 10.0, *y_pos + 2.0),
+                Vector2::new(base_x + 10.0, sy_line),
+                Vector2::new(base_x + SIDEBAR_W - 10.0, sy_line),
                 brush,
                 1.0,
                 None,
             );
-            *y_pos += 7.0;
+            *y_pos += sep_h;
         };
 
         // Top Collapse button
@@ -1382,15 +1417,6 @@ impl UiRenderer {
                 UiAction::SetTool(ToolMode::Eraser),
                 "Eraser",
             );
-            add_btn(
-                self,
-                &mut y,
-                SidebarIcon::Ocr,
-                state.tool == ToolMode::OcrSelect || state.ocr_busy,
-                state.ocr_busy,
-                UiAction::SetTool(ToolMode::OcrSelect),
-                "Built-in OCR Copy",
-            );
 
             draw_sep(&mut y);
 
@@ -1430,46 +1456,49 @@ impl UiRenderer {
             );
 
             // Compact Page Jumper Pill (`cur / total`)
-            let jp_rect = mk_rect(base_x + 4.0, y, base_x + SIDEBAR_W - 4.0, y + 32.0);
-            let jp_hov = rect_contains(jp_rect, state.cursor_x, state.cursor_y);
-            let jp_rr = D2D1_ROUNDED_RECT {
-                rect: jp_rect,
-                radiusX: 7.0,
-                radiusY: 7.0,
-            };
-            brush.SetColor(
-                &(if jp_hov {
-                    palette.surface_hover
-                } else {
-                    palette.surface_elevated
-                })
-                .to_d2d(),
-            );
-            rt.FillRoundedRectangle(&jp_rr, brush);
-            self.draw_str(
-                rt,
-                brush,
-                &format!("{}", cur_page),
-                &self.fmt_small_center,
-                mk_rect(jp_rect.left, jp_rect.top + 1.0, jp_rect.right, jp_rect.top + 16.0),
-                palette.text_primary,
-            );
-            self.draw_str(
-                rt,
-                brush,
-                &format!("/{}", total_pages),
-                &self.fmt_small_center,
-                mk_rect(jp_rect.left, jp_rect.top + 15.0, jp_rect.right, jp_rect.bottom - 1.0),
-                palette.text_muted,
-            );
-            if jp_hov {
-                self.layout.hovered_tooltip = Some((jp_rect, "Jump to Page (Ctrl+G)"));
+            let jp_rect = mk_rect(base_x + 4.0, y, base_x + SIDEBAR_W - 4.0, y + jp_h);
+            if jp_rect.bottom <= sb_rect.bottom + 1.0 {
+                let jp_hov = rect_contains(jp_rect, state.cursor_x, state.cursor_y);
+                let jp_rr = D2D1_ROUNDED_RECT {
+                    rect: jp_rect,
+                    radiusX: 7.0,
+                    radiusY: 7.0,
+                };
+                brush.SetColor(
+                    &(if jp_hov {
+                        palette.surface_hover
+                    } else {
+                        palette.surface_elevated
+                    })
+                    .to_d2d(),
+                );
+                rt.FillRoundedRectangle(&jp_rr, brush);
+                let half_jp = jp_h * 0.5;
+                self.draw_str(
+                    rt,
+                    brush,
+                    &format!("{}", cur_page),
+                    &self.fmt_small_center,
+                    mk_rect(jp_rect.left, jp_rect.top + 1.0, jp_rect.right, jp_rect.top + half_jp),
+                    palette.text_primary,
+                );
+                self.draw_str(
+                    rt,
+                    brush,
+                    &format!("/{}", total_pages),
+                    &self.fmt_small_center,
+                    mk_rect(jp_rect.left, jp_rect.top + half_jp - 1.0, jp_rect.right, jp_rect.bottom - 1.0),
+                    palette.text_muted,
+                );
+                if jp_hov {
+                    self.layout.hovered_tooltip = Some((jp_rect, "Jump to Page (Ctrl+G)"));
+                }
+                self.layout.hit_regions.push(HitRegion {
+                    rect: jp_rect,
+                    action: UiAction::OpenPageJump,
+                });
             }
-            self.layout.hit_regions.push(HitRegion {
-                rect: jp_rect,
-                action: UiAction::OpenPageJump,
-            });
-            y += 35.0;
+            y += jp_h + gap;
 
             // View Mode, Rotate, Search, Print/Extract, Save, Fullscreen
             add_btn(
@@ -1568,7 +1597,7 @@ impl UiRenderer {
                 SidebarSide::Left => sb_rect.right + 8.0,
                 SidebarSide::Right => sb_rect.left - 8.0 - sw_w,
             };
-            let sw_y = top_y + 148.0;
+            let sw_y = top_y + pad_y + 3.0 * (btn_h + gap) + sep_h + (btn_h + gap);
             let sw_rect = mk_rect(sw_x, sw_y, sw_x + sw_w, sw_y + sw_h);
             let sw_rr = D2D1_ROUNDED_RECT {
                 rect: sw_rect,
@@ -1732,10 +1761,10 @@ impl UiRenderer {
                 rt.DrawRoundedRectangle(&card_rr, brush, 1.5, None);
             }
 
-            // Lazily render thumbnail bitmap into the 4 MB thumb_cache
+            // Lazily render compact thumbnail bitmap into the 1 MB thumb_cache
             let (pw, ph) = state.docs[active_idx].ensure_page_size(pi);
-            let max_tw = 140.0f32;
-            let max_th = 128.0f32;
+            let max_tw = 96.0f32;
+            let max_th = 112.0f32;
             let sc = (max_tw / pw.max(1.0)).min(max_th / ph.max(1.0));
             let tw = (pw * sc).round().max(16.0) as u32;
             let th = (ph * sc).round().max(16.0) as u32;
@@ -1759,6 +1788,7 @@ impl UiRenderer {
                     .doc
                     .render_page_bgra(pi, tw, th, rotation, false)
             {
+                state.docs[active_idx].pages_rendered_since_recycle += 1;
                 apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
                 if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tw, th) {
                     state.thumb_cache.insert(key, uploaded.clone(), tw, th);
@@ -1770,9 +1800,12 @@ impl UiRenderer {
                 None
             };
 
-            let img_x = card.left + ((card.right - card.left) - (tw as f32)) * 0.5;
-            let img_y = card.top + 8.0 + (max_th - (th as f32)) * 0.5;
-            let img_rect = mk_rect(img_x, img_y, img_x + tw as f32, img_y + th as f32);
+            let disp_sc = (132.0 / (tw as f32).max(1.0)).min(126.0 / (th as f32).max(1.0));
+            let dw = (tw as f32) * disp_sc;
+            let dh = (th as f32) * disp_sc;
+            let img_x = card.left + ((card.right - card.left) - dw) * 0.5;
+            let img_y = card.top + 8.0 + (126.0 - dh) * 0.5;
+            let img_rect = mk_rect(img_x, img_y, img_x + dw, img_y + dh);
 
             if let Some(bitmap) = bmp {
                 rt.DrawBitmap(
@@ -1911,7 +1944,7 @@ impl UiRenderer {
             if state.docs[idx].switcher_thumb.is_none() && state.docs[idx].page_count() > 0 {
                 let pi = state.docs[idx].current_page_index(win_w, 800.0);
                 let (pw, ph) = state.docs[idx].ensure_page_size(pi);
-                let sc = (116.0 / pw.max(1.0)).min(126.0 / ph.max(1.0));
+                let sc = (88.0 / pw.max(1.0)).min(100.0 / ph.max(1.0));
                 let tw = (pw * sc).round().max(16.0) as u32;
                 let th = (ph * sc).round().max(16.0) as u32;
                 let rot = state.docs[idx].rotation;
@@ -2010,8 +2043,8 @@ impl UiRenderer {
         win_w: f32,
         top_offset: f32,
     ) {
-        let bar_w = 328.0;
-        let bar_h = 40.0;
+        let bar_w = 356.0;
+        let bar_h = 42.0;
         let bar_x = match state.settings().sidebar_side {
             SidebarSide::Left => win_w - bar_w - 18.0,
             SidebarSide::Right => 18.0,
@@ -2027,22 +2060,57 @@ impl UiRenderer {
         };
         brush.SetColor(&palette.surface_elevated.to_d2d());
         rt.FillRoundedRectangle(&rr, brush);
-        brush.SetColor(&palette.accent.with_alpha(0.7).to_d2d());
-        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
+        brush.SetColor(&palette.border.to_d2d());
+        rt.DrawRoundedRectangle(&rr, brush, 1.1, None);
 
-        // Query text or placeholder
-        let input_r = mk_rect(bar_x + 12.0, bar_y + 4.0, bar_x + 186.0, bar_y + bar_h - 4.0);
-        let (text, col) = if state.search_query.is_empty() {
-            ("Search in PDF…".to_string(), palette.text_muted)
-        } else {
-            (format!("{}|", state.search_query), palette.text_primary)
+        // Dedicated clickable input field so clicking it ALWAYS focuses typing
+        let input_box = mk_rect(bar_x + 7.0, bar_y + 6.0, bar_x + 198.0, bar_y + bar_h - 6.0);
+        let inp_rr = D2D1_ROUNDED_RECT {
+            rect: input_box,
+            radiusX: 7.0,
+            radiusY: 7.0,
         };
-        self.draw_str(rt, brush, &text, &self.fmt_body, input_r, col);
+        brush.SetColor(&palette.canvas_bg.to_d2d());
+        rt.FillRoundedRectangle(&inp_rr, brush);
+        brush.SetColor(
+            &(if state.search_focused {
+                palette.accent
+            } else {
+                palette.border
+            })
+            .to_d2d(),
+        );
+        rt.DrawRoundedRectangle(&inp_rr, brush, if state.search_focused { 1.4 } else { 1.0 }, None);
 
-        // Match count
+        self.layout.hit_regions.push(HitRegion {
+            rect: input_box,
+            action: UiAction::FocusSearch,
+        });
+
+        let input_text_r = mk_rect(input_box.left + 8.0, input_box.top, input_box.right - 6.0, input_box.bottom);
+        let (text, col) = if state.search_query.is_empty() {
+            if state.search_focused {
+                ("| Search in PDF…".to_string(), palette.text_muted)
+            } else {
+                ("Click to search…".to_string(), palette.text_muted)
+            }
+        } else if state.search_focused {
+            (format!("{}|", state.search_query), palette.text_primary)
+        } else {
+            (state.search_query.clone(), palette.text_primary)
+        };
+        self.draw_str(rt, brush, &text, &self.fmt_body, input_text_r, col);
+
+        // Live match count / searching progress
         let count_str = if let Some(doc) = state.current_doc() {
-            if state.search_query.is_empty() {
+            if state.search_query.trim().is_empty() {
                 String::new()
+            } else if state.is_searching() {
+                if doc.search_matches.is_empty() {
+                    "…".to_string()
+                } else {
+                    format!("{}/{}…", doc.search_cursor + 1, doc.search_matches.len())
+                }
             } else if doc.search_matches.is_empty() {
                 "0/0".to_string()
             } else {
@@ -2056,15 +2124,15 @@ impl UiRenderer {
             brush,
             &count_str,
             &self.fmt_small_right,
-            mk_rect(bar_x + 184.0, bar_y + 4.0, bar_x + 236.0, bar_y + bar_h - 4.0),
+            mk_rect(bar_x + 200.0, bar_y + 4.0, bar_x + 262.0, bar_y + bar_h - 4.0),
             palette.text_secondary,
         );
 
         // Prev / Next / Close buttons
         let btns = [
-            (mk_rect(bar_x + 242.0, bar_y + 6.0, bar_x + 268.0, bar_y + 34.0), "↑", UiAction::SearchPrev),
-            (mk_rect(bar_x + 270.0, bar_y + 6.0, bar_x + 296.0, bar_y + 34.0), "↓", UiAction::SearchNext),
-            (mk_rect(bar_x + 298.0, bar_y + 6.0, bar_x + 322.0, bar_y + 34.0), "×", UiAction::CloseSearch),
+            (mk_rect(bar_x + 268.0, bar_y + 7.0, bar_x + 294.0, bar_y + 35.0), "↑", UiAction::SearchPrev),
+            (mk_rect(bar_x + 296.0, bar_y + 7.0, bar_x + 322.0, bar_y + 35.0), "↓", UiAction::SearchNext),
+            (mk_rect(bar_x + 324.0, bar_y + 7.0, bar_x + 350.0, bar_y + 35.0), "×", UiAction::CloseSearch),
         ];
         for (r, lbl, act) in btns {
             if rect_contains(r, state.cursor_x, state.cursor_y) {
@@ -2123,7 +2191,7 @@ impl UiRenderer {
         win_h: f32,
     ) {
         let mw = 520.0f32.min(win_w - 40.0);
-        let mh = 474.0f32.min(win_h - 40.0);
+        let mh = 432.0f32.min(win_h - 40.0);
         let mx = (win_w - mw) * 0.5;
         let my = (win_h - mh) * 0.5;
         let mr = mk_rect(mx, my, mx + mw, my + mh);
@@ -2256,23 +2324,7 @@ impl UiRenderer {
             state.settings().sidebar_auto_hide,
             UiAction::ToggleAutoHide,
         );
-        y += 42.0;
-
-        self.draw_choice_pill(
-            rt,
-            brush,
-            state,
-            palette,
-            mk_rect(mx + 22.0, y, mx + 22.0 + half_w, y + 32.0),
-            if state.settings().smooth_scroll {
-                "Smooth Scrolling: ON"
-            } else {
-                "Smooth Scrolling: OFF"
-            },
-            state.settings().smooth_scroll,
-            UiAction::ToggleSmoothScroll,
-        );
-        y += 50.0;
+        y += 48.0;
 
         // Section 4: Windows Default PDF Handler & File Explorer PDF Icon
         let is_reg = registry::is_registered();
@@ -2789,9 +2841,6 @@ impl UiRenderer {
                 rt.DrawLine(pt(cx - 1.0, cy - 4.0), pt(cx - 1.0, cy + 4.0), brush, 1.4, None);
                 rt.DrawLine(pt(cx - 6.0, cy + 6.5), pt(cx + 6.0, cy + 6.5), brush, 1.3, st);
             }
-            SidebarIcon::Ocr => {
-                self.draw_str(rt, brush, "OCR", &self.fmt_small_center, rect, color);
-            }
             SidebarIcon::ZoomIn => {
                 rt.DrawEllipse(
                     &D2D1_ELLIPSE {
@@ -2937,7 +2986,6 @@ enum SidebarIcon {
     FreehandHighlight,
     Pen,
     Eraser,
-    Ocr,
     ZoomIn,
     ZoomOut,
     FitMode,

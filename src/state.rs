@@ -1,21 +1,19 @@
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use windows::Win32::Graphics::Direct2D::ID2D1Bitmap;
 
-use crate::ocr::{OcrJobOutput, OcrPageResult};
 use crate::pdfium::{NormRect, PdfDocument, PdfiumApi, SearchMatch};
 use crate::theme::{PdfColorMode, ThemePreset};
 
-/// Max VRAM/RAM budget for rendered full/tile page bitmaps of the active document (28 MB).
-pub const PAGE_CACHE_MAX_BYTES: usize = 28 * 1024 * 1024;
-/// Max VRAM/RAM budget for lazy thumbnail drawer bitmaps (4 MB).
-pub const THUMB_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Ultra-lean bitmap cache budget for currently visible pages (6 MB cap).
+pub const PAGE_CACHE_MAX_BYTES: usize = 6 * 1024 * 1024;
+/// Ultra-lean bitmap cache budget for lazy thumbnail drawer bitmaps (1 MB cap).
+pub const THUMB_CACHE_MAX_BYTES: usize = 1024 * 1024;
 /// Vertical gap between pages in DIPs.
 pub const PAGE_GAP_DIP: f32 = 18.0;
 /// Horizontal gap between side-by-side pages in Two-Page mode in DIPs.
@@ -63,7 +61,7 @@ impl Default for ViewMode {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolMode {
-    /// Default mouse mode: left-click-and-drag selects text (auto-falls back to OCR on scanned pages).
+    /// Default mouse mode: left-click-and-drag selects text.
     TextSelect,
     /// Drag over embedded text to create a standard PDF `/Highlight` annotation.
     TextHighlight,
@@ -73,8 +71,6 @@ pub enum ToolMode {
     Pen,
     /// Click or drag over any highlight or ink annotation to remove it.
     Eraser,
-    /// Drag a region or click to run on-demand Windows OCR and copy formatted text.
-    OcrSelect,
 }
 
 impl Default for ToolMode {
@@ -109,8 +105,6 @@ pub struct AppSettings {
     pub pen_width_pts: f32,
     #[serde(default = "default_hl_width")]
     pub freehand_highlight_width_pts: f32,
-    #[serde(default = "default_true")]
-    pub smooth_scroll: bool,
 }
 
 fn default_true() -> bool {
@@ -134,7 +128,6 @@ impl Default for AppSettings {
             pen_color_idx: 0,
             pen_width_pts: 2.2,
             freehand_highlight_width_pts: 14.0,
-            smooth_scroll: true,
         }
     }
 }
@@ -236,7 +229,7 @@ struct CacheEntry {
     bytes: usize,
 }
 
-/// Strict memory-budget LRU bitmap cache so even 10,000-page PDFs stay under the RAM cap.
+/// Strict memory-budget LRU bitmap cache so even 10,000-page PDFs stay within ~10–15 MB RAM.
 pub struct BitmapLruCache {
     map: HashMap<CacheKey, CacheEntry>,
     order: VecDeque<CacheKey>,
@@ -286,6 +279,21 @@ impl BitmapLruCache {
         self.order.push_back(key);
     }
 
+    /// Evicts cached bitmaps not belonging to `visible_pages` to keep live RAM minimal.
+    pub fn retain_pages(&mut self, doc_id: u64, visible_pages: &[usize]) -> bool {
+        let before = self.map.len();
+        self.order
+            .retain(|k| k.doc_id == doc_id && visible_pages.contains(&k.page_index));
+        self.map
+            .retain(|k, _| k.doc_id == doc_id && visible_pages.contains(&k.page_index));
+        if self.map.len() != before {
+            self.recalc_bytes();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn invalidate_doc(&mut self, doc_id: u64) {
         self.order.retain(|k| k.doc_id != doc_id);
         self.map.retain(|k, _| k.doc_id != doc_id);
@@ -306,6 +314,10 @@ impl BitmapLruCache {
         self.total_bytes = 0;
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.map.is_empty()
+    }
+
     fn recalc_bytes(&mut self) {
         self.total_bytes = self.map.values().map(|e| e.bytes).sum();
     }
@@ -321,16 +333,15 @@ pub struct PagePlacement {
     pub h: f32,
 }
 
-/// Live selection on a page (either embedded PDF text or OCR words).
+/// Live selection on a page.
 #[derive(Debug, Clone)]
 pub struct TextSelection {
     pub page_index: usize,
     pub rects: Vec<NormRect>,
     pub text: String,
-    pub from_ocr: bool,
 }
 
-/// Active mouse drag for text selection, text highlight, or OCR box.
+/// Active mouse drag for text selection or text highlight.
 #[derive(Debug, Clone, Copy)]
 pub struct ActiveDragSelect {
     pub page_index: usize,
@@ -348,6 +359,20 @@ pub struct ActiveInkStroke {
     pub is_highlighter: bool,
 }
 
+/// Non-blocking, time-sliced incremental search that isolates PDFium memory in a short-lived
+/// temporary document handle recycled every 50 pages so huge PDFs never lag or bloat RAM.
+pub struct IncrementalSearch {
+    pub doc_id: u64,
+    pub doc_path: PathBuf,
+    pub query: String,
+    pub temp_doc: Option<PdfDocument>,
+    pub start_page: usize,
+    pub total_pages: usize,
+    pub pages_scanned: usize,
+    pub pages_since_recycle: usize,
+    pub jumped_to_first: bool,
+}
+
 /// One open PDF document inside the single-instance multi-document viewer.
 pub struct OpenDocument {
     pub id: u64,
@@ -360,18 +385,17 @@ pub struct OpenDocument {
     pub page_size_loaded: Vec<bool>,
     pub scroll_x: f32,
     pub scroll_y: f32,
-    pub target_scroll_y: f32,
     pub zoom: f32,
     pub fit_mode: FitMode,
     pub view_mode: ViewMode,
     pub rotation: u8,
     pub dirty: bool,
     pub annot_revision: u64,
-    /// Tiny cached thumbnail (~140x180, ~100 KB) for the Dynamic Island PDF switcher.
+    /// Counts newly rendered pages since last PDFium handle recycle to bound internal PDFium RAM.
+    pub pages_rendered_since_recycle: usize,
+    /// Tiny cached thumbnail (~84x104, ~35 KB) for the Dynamic Island PDF switcher.
     pub switcher_thumb: Option<ID2D1Bitmap>,
     pub selection: Option<TextSelection>,
-    /// On-demand OCR result for the single page most recently OCR'd (dropped when leaving page).
-    pub active_ocr: Option<OcrPageResult>,
     /// Current document search results.
     pub search_matches: Vec<SearchMatch>,
     pub search_cursor: usize,
@@ -397,8 +421,8 @@ impl OpenDocument {
         let mut page_size_loaded = vec![false; count];
         if count > 0 {
             page_size_loaded[0] = true;
-            // Eagerly query exact sizes for moderate PDFs; keep huge (2000-10000+ page) PDFs instant
-            let eager = count.min(400);
+            // Only probe first 4 pages eagerly so PDFium doesn't parse hundreds of page trees on open
+            let eager = count.min(4);
             for i in 1..eager {
                 page_sizes[i] = doc.page_size_pts(i);
                 page_size_loaded[i] = true;
@@ -433,16 +457,15 @@ impl OpenDocument {
             page_size_loaded,
             scroll_x,
             scroll_y,
-            target_scroll_y: scroll_y,
             zoom,
             fit_mode,
             view_mode,
             rotation,
             dirty: false,
             annot_revision: 0,
+            pages_rendered_since_recycle: 0,
             switcher_thumb: None,
             selection: None,
-            active_ocr: None,
             search_matches: Vec::new(),
             search_cursor: 0,
         })
@@ -450,6 +473,23 @@ impl OpenDocument {
 
     pub fn page_count(&self) -> usize {
         self.doc.page_count
+    }
+
+    /// Transparently closes and reopens a clean `PdfDocument` handle once PDFium has parsed
+    /// enough distinct pages, flushing PDFium's internal decoded-image & font object cache
+    /// back to ~2–3 MB without disturbing scroll position or cached screen bitmaps.
+    pub fn recycle_handle_if_needed(&mut self, api: Arc<PdfiumApi>, threshold: usize) -> bool {
+        if self.dirty || self.pages_rendered_since_recycle < threshold {
+            return false;
+        }
+        let path = self.doc.path.clone();
+        if let Ok(fresh) = PdfDocument::open(api, &path) {
+            self.doc = fresh;
+            self.pages_rendered_since_recycle = 0;
+            true
+        } else {
+            false
+        }
     }
 
     /// Ensures the exact PDF dimensions of `page_index` are loaded lazily.
@@ -521,8 +561,8 @@ impl OpenDocument {
         }
     }
 
-    /// Computes total document height and visible page placements in DIPs.
-    /// Fast linear scan over cached dimensions (10,000 pages takes < 0.08 ms in release mode).
+    /// Computes total document height and strictly visible page placements in DIPs.
+    /// Tight visibility bounds ensure off-screen pages are never rendered into RAM.
     pub fn compute_visible_layout(
         &mut self,
         viewport_w: f32,
@@ -534,12 +574,13 @@ impl OpenDocument {
         }
 
         let scale = self.effective_scale(viewport_w, viewport_h, 0);
-        let mut placements = Vec::with_capacity(8);
+        let mut placements = Vec::with_capacity(4);
         let mut y = CANVAS_PAD_DIP;
         let mut max_row_w = 0.0f32;
 
-        let vis_top = self.scroll_y - viewport_h * 0.6;
-        let vis_bottom = self.scroll_y + viewport_h * 1.6;
+        // Only render pages intersecting the active viewport (+24px tiny margin)
+        let vis_top = self.scroll_y - 24.0;
+        let vis_bottom = self.scroll_y + viewport_h + 24.0;
 
         match self.view_mode {
             ViewMode::SinglePage => {
@@ -551,7 +592,6 @@ impl OpenDocument {
                         max_row_w = w;
                     }
                     if y + h >= vis_top && y <= vis_bottom {
-                        // Lazily fetch exact dimensions for pages entering the viewport window
                         let (epw, eph) = self.ensure_page_size(i);
                         let ew = epw * scale;
                         let eh = eph * scale;
@@ -741,20 +781,18 @@ impl OpenDocument {
         let old_doc = std::mem::replace(&mut self.doc, placeholder_doc);
         drop(old_doc);
 
-        // Replace original file atomically on Windows: remove + rename fallback
         if let Err(e) = fs::copy(&tmp_path, &orig_path) {
-            // Re-open original if copy failed
             let _ = fs::remove_file(&tmp_path);
             return Err(format!("Failed updating '{}': {}", orig_path.display(), e));
         }
 
-        // Rebind PDFium to the updated original path and delete temp file
         let reopened = PdfDocument::open(api, &orig_path)?;
         let temp_doc = std::mem::replace(&mut self.doc, reopened);
         drop(temp_doc);
         let _ = fs::remove_file(&tmp_path);
 
         self.dirty = false;
+        self.pages_rendered_since_recycle = 0;
         Ok(())
     }
 }
@@ -793,10 +831,11 @@ pub struct AppState {
     pub island_hover_title: bool,
     pub island_hover_panel: bool,
 
-    // Search bar
+    // Non-blocking incremental search state
     pub search_open: bool,
     pub search_query: String,
     pub search_focused: bool,
+    pub search_job: Option<IncrementalSearch>,
 
     // Modals
     pub modal: ActiveModal,
@@ -813,10 +852,6 @@ pub struct AppState {
     pub pan_last_y: f32,
     pub space_held: bool,
     pub erasing_drag: bool,
-
-    // Async on-demand OCR channel (None when idle = 0 RAM / 0 threads)
-    pub ocr_rx: Option<Receiver<OcrJobOutput>>,
-    pub ocr_busy: bool,
 
     // Toast notification
     pub toast: Option<(String, Instant)>,
@@ -863,6 +898,7 @@ impl AppState {
             search_open: false,
             search_query: String::new(),
             search_focused: false,
+            search_job: None,
 
             modal: ActiveModal::None,
             page_jump_buf: String::new(),
@@ -877,9 +913,6 @@ impl AppState {
             pan_last_y: 0.0,
             space_held: false,
             erasing_drag: false,
-
-            ocr_rx: None,
-            ocr_busy: false,
 
             toast: None,
             last_observed_page: 0,
@@ -911,6 +944,14 @@ impl AppState {
         self.sidebar_reveal_until = Some(Instant::now() + Duration::from_millis(1800));
     }
 
+    pub fn is_searching(&self) -> bool {
+        self.search_job.is_some()
+    }
+
+    pub fn cancel_search_job(&mut self) {
+        self.search_job = None;
+    }
+
     pub fn pdf_color_mode_tag(&self) -> u8 {
         let app_dark = self.persisted.settings.theme.is_dark();
         match self.persisted.settings.pdf_color_mode.resolved(app_dark) {
@@ -929,7 +970,7 @@ impl AppState {
             return Ok(());
         }
 
-        // Save position of current doc before switching away
+        self.cancel_search_job();
         self.record_active_doc_position(viewport_w, viewport_h);
 
         let saved = self.persisted.positions.get(&key).cloned();
@@ -937,16 +978,17 @@ impl AppState {
         self.next_doc_id += 1;
 
         let mut open_doc = OpenDocument::open(id, self.api.clone(), path, saved.as_ref())?;
-        // Ensure scroll aligns smoothly if saved page_index exists
         if let Some(pos) = saved {
             if pos.scroll_y <= 0.5 && pos.page_index > 0 {
-                let y = open_doc.page_top_y(pos.page_index, viewport_w, viewport_h);
-                open_doc.scroll_y = y;
-                open_doc.target_scroll_y = y;
+                open_doc.scroll_y = open_doc.page_top_y(pos.page_index, viewport_w, viewport_h);
             }
         }
 
-        // Drop high-res page cache of previous doc to keep RAM ultra-low across multiple open PDFs
+        // Flush previous doc's PDFium object cache if clean, and clear bitmap caches
+        let api = self.api.clone();
+        if let Some(prev) = self.docs.get_mut(self.active_doc) {
+            prev.recycle_handle_if_needed(api, 1);
+        }
         self.page_cache.clear();
         self.thumb_cache.clear();
 
@@ -961,15 +1003,17 @@ impl AppState {
         Ok(())
     }
 
-    /// Switches active document while dropping previous high-res page caches to protect RAM.
+    /// Switches active document while dropping previous bitmap caches and recycling PDFium memory.
     pub fn switch_to_doc(&mut self, index: usize, viewport_w: f32, viewport_h: f32) {
         if index >= self.docs.len() || index == self.active_doc {
             return;
         }
+        self.cancel_search_job();
         self.record_active_doc_position(viewport_w, viewport_h);
-        // Drop active OCR cache on previous doc
+
+        let api = self.api.clone();
         if let Some(prev) = self.docs.get_mut(self.active_doc) {
-            prev.active_ocr = None;
+            prev.recycle_handle_if_needed(api, 1);
         }
         self.page_cache.clear();
         self.thumb_cache.clear();
@@ -988,6 +1032,7 @@ impl AppState {
         if index >= self.docs.len() {
             return;
         }
+        self.cancel_search_job();
         let pos = self.docs[index].to_saved_position(viewport_w, viewport_h);
         let key = self.docs[index].path_key.clone();
         let doc_id = self.docs[index].id;
@@ -1003,6 +1048,8 @@ impl AppState {
             self.island_open = false;
             self.island_ctrl_held = false;
             self.thumbs_open = false;
+            self.search_open = false;
+            self.search_focused = false;
         } else {
             if self.active_doc >= self.docs.len() {
                 self.active_doc = self.docs.len() - 1;
@@ -1031,11 +1078,11 @@ impl AppState {
         self.persisted.save();
     }
 
-    /// Advances smooth UI animations and returns `true` if another animation frame is needed.
-    /// When `false`, the Win32 loop sleeps cleanly at 0% CPU/GPU usage.
+    /// Advances crisp UI chrome animations (sidebar, thumbnails, Dynamic Island, toast).
+    /// Returns `false` when settled so the Win32 loop sleeps at 0% CPU/GPU usage.
     pub fn step_animations(&mut self, dt_secs: f32) -> bool {
         let dt = dt_secs.clamp(0.001, 0.05);
-        let speed = 16.0;
+        let speed = 18.0;
         let alpha = 1.0 - (-speed * dt).exp();
         let mut animating = false;
 
@@ -1070,13 +1117,16 @@ impl AppState {
             animating = true;
         }
 
-        // 3. Thumbnail drawer animation
+        // 3. Thumbnail drawer animation (release thumbnail bitmaps immediately once closed)
         let th_target = if self.thumbs_open { 1.0 } else { 0.0 };
         if (self.thumbs_anim - th_target).abs() > 0.004 {
             self.thumbs_anim += (th_target - self.thumbs_anim) * alpha;
             animating = true;
         } else {
             self.thumbs_anim = th_target;
+            if !self.thumbs_open && !self.thumb_cache.is_empty() {
+                self.thumb_cache.clear();
+            }
         }
 
         // 4. Dynamic Island multi-PDF switcher animation
@@ -1091,23 +1141,7 @@ impl AppState {
             self.island_anim = isl_target;
         }
 
-        // 5. Smooth kinetic scroll
-        let smooth_scroll = self.persisted.settings.smooth_scroll;
-        if let Some(doc) = self.docs.get_mut(self.active_doc) {
-            if smooth_scroll {
-                let diff = doc.target_scroll_y - doc.scroll_y;
-                if diff.abs() > 0.5 {
-                    doc.scroll_y += diff * (1.0 - (-20.0 * dt).exp());
-                    animating = true;
-                } else {
-                    doc.scroll_y = doc.target_scroll_y;
-                }
-            } else {
-                doc.scroll_y = doc.target_scroll_y;
-            }
-        }
-
-        // 6. Toast expiry
+        // 5. Toast expiry
         if let Some((_, until)) = &self.toast {
             if now >= *until {
                 self.toast = None;

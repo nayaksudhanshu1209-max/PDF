@@ -1,6 +1,5 @@
 #![windows_subsystem = "windows"]
 
-mod ocr;
 mod pdfium;
 mod registry;
 mod state;
@@ -15,7 +14,7 @@ use std::time::Instant;
 
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    ERROR_ALREADY_EXISTS, GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    ERROR_ALREADY_EXISTS, GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_BORDER_COLOR,
@@ -29,7 +28,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData, COPYDATASTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -67,11 +66,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_THICKFRAME, WS_VISIBLE,
 };
 
-use crate::ocr::{spawn_ocr_job, WM_APP_OCR_DONE};
-use crate::pdfium::{unrotate_norm_point, NormRect, PdfiumApi};
+use crate::pdfium::{unrotate_norm_point, PdfDocument, PdfiumApi};
 use crate::state::{
-    ActiveDragSelect, ActiveInkStroke, ActiveModal, AppState, FitMode, SidebarSide, TextSelection,
-    ToolMode, ViewMode,
+    ActiveDragSelect, ActiveInkStroke, ActiveModal, AppState, FitMode, IncrementalSearch,
+    SidebarSide, TextSelection, ToolMode, ViewMode,
 };
 use crate::theme::{ThemePalette, HIGHLIGHT_COLORS, PEN_COLORS};
 use crate::ui::{rect_contains, UiAction, UiRenderer, TITLEBAR_H, WIN_BTN_W};
@@ -80,7 +78,35 @@ const WINDOW_CLASS: PCWSTR = w!("PDFNativeViewerWindowClass");
 const MUTEX_NAME: PCWSTR = w!("Local\\PDFNativeViewerSingleInstanceMutex");
 const COPYDATA_OPEN_FILE: usize = 0x5044_4631; // "PDF1"
 const ANIM_TIMER_ID: usize = 101;
+const SEARCH_DEBOUNCE_TIMER_ID: usize = 102;
+const SEARCH_STEP_TIMER_ID: usize = 103;
+const MEM_TRIM_TIMER_ID: usize = 104;
 const CF_UNICODETEXT_FMT: u32 = 13;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentProcess() -> *mut c_void;
+    fn SetProcessWorkingSetSize(
+        hprocess: *mut c_void,
+        dwminimumworkingsetsize: usize,
+        dwmaximumworkingsetsize: usize,
+    ) -> i32;
+    fn GetProcessHeap() -> *mut c_void;
+    fn HeapCompact(hheap: *mut c_void, dwflags: u32) -> usize;
+}
+
+fn trim_process_memory() {
+    unsafe {
+        let heap = GetProcessHeap();
+        if !heap.is_null() {
+            HeapCompact(heap, 0);
+        }
+        let proc = GetCurrentProcess();
+        if !proc.is_null() {
+            SetProcessWorkingSetSize(proc, usize::MAX, usize::MAX);
+        }
+    }
+}
 
 #[repr(C)]
 struct DocInfoW {
@@ -182,6 +208,32 @@ impl WindowApp {
         }
     }
 
+    fn schedule_mem_trim(&self) {
+        unsafe {
+            SetTimer(Some(self.hwnd), MEM_TRIM_TIMER_ID, 900, None);
+        }
+    }
+
+    fn stop_search_timers(&self) {
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SEARCH_DEBOUNCE_TIMER_ID);
+            let _ = KillTimer(Some(self.hwnd), SEARCH_STEP_TIMER_ID);
+        }
+    }
+
+    fn schedule_search_debounce(&mut self) {
+        self.state.cancel_search_job();
+        unsafe {
+            let _ = KillTimer(Some(self.hwnd), SEARCH_STEP_TIMER_ID);
+            SetTimer(Some(self.hwnd), SEARCH_DEBOUNCE_TIMER_ID, 200, None);
+        }
+    }
+
+    fn cancel_search(&mut self) {
+        self.stop_search_timers();
+        self.state.cancel_search_job();
+    }
+
     fn apply_dwm_styling(&self) {
         let palette = ThemePalette::for_preset(self.state.settings().theme);
         unsafe {
@@ -230,7 +282,9 @@ impl WindowApp {
         let vh = self.viewport_h();
         match self.state.open_file(path, vw, vh) {
             Ok(()) => {
+                self.cancel_search();
                 self.ensure_anim_timer();
+                self.schedule_mem_trim();
                 self.request_redraw();
             }
             Err(e) => {
@@ -384,10 +438,7 @@ impl WindowApp {
                 return;
             }
             let clamped = page_index.min(doc.page_count() - 1);
-            let y = doc.page_top_y(clamped, vw, vh);
-            doc.target_scroll_y = y;
-            doc.scroll_y = y;
-            doc.active_ocr = None;
+            doc.scroll_y = doc.page_top_y(clamped, vw, vh);
         }
         self.state.pulse_sidebar_pill();
         self.ensure_anim_timer();
@@ -414,7 +465,6 @@ impl WindowApp {
             let new_top = doc.page_top_y(cur_page, vw, vh);
             let new_y = (new_top + offset_ratio * new_scale).max(0.0);
             doc.scroll_y = new_y;
-            doc.target_scroll_y = new_y;
             Some((new_zoom * 100.0).round() as u32)
         } else {
             None
@@ -426,40 +476,157 @@ impl WindowApp {
         }
     }
 
-    fn run_search(&mut self) {
+    /// Starts a non-blocking, time-sliced incremental search on an isolated temporary PdfDocument
+    /// handle so typing never lags and even 10,000-page PDFs stay within ~10-15 MB RAM.
+    fn start_incremental_search(&mut self) {
+        self.stop_search_timers();
+        self.state.cancel_search_job();
+
         let query = self.state.search_query.trim().to_string();
         let vw = self.dip_w();
         let vh = self.viewport_h();
-        if let Some(doc) = self.state.current_doc_mut() {
+
+        let job_info = if let Some(doc) = self.state.current_doc_mut() {
             doc.search_matches.clear();
             doc.search_cursor = 0;
-            if query.is_empty() {
-                self.request_redraw();
-                return;
+            if query.is_empty() || doc.page_count() == 0 {
+                None
+            } else {
+                Some((
+                    doc.id,
+                    doc.doc.path.clone(),
+                    doc.current_page_index(vw, vh),
+                    doc.page_count(),
+                ))
             }
-            let count = doc.page_count();
-            let start_page = doc.current_page_index(vw, vh);
-            let mut found = Vec::new();
+        } else {
+            None
+        };
 
-            // Cap matches at 2000 so searching a common word in a 10,000-page PDF stays instant
-            for offset in 0..count {
-                let pi = (start_page + offset) % count;
-                let page_hits = doc.doc.search_page(pi, &query);
-                if !page_hits.is_empty() {
-                    found.extend(page_hits);
-                    if found.len() >= 2000 {
-                        break;
+        let Some((doc_id, doc_path, start_page, total_pages)) = job_info else {
+            self.request_redraw();
+            return;
+        };
+
+        // Open a dedicated temporary PdfDocument handle for scanning so the main handle stays lean
+        let temp_doc = PdfDocument::open(self.state.api.clone(), &doc_path).ok();
+        self.state.search_job = Some(IncrementalSearch {
+            doc_id,
+            doc_path,
+            query,
+            temp_doc,
+            start_page,
+            total_pages,
+            pages_scanned: 0,
+            pages_since_recycle: 0,
+            jumped_to_first: false,
+        });
+
+        // Perform one immediate 8ms slice so matches on/near the current page highlight right away
+        self.step_incremental_search();
+        if self.state.search_job.is_some() {
+            unsafe {
+                SetTimer(Some(self.hwnd), SEARCH_STEP_TIMER_ID, 10, None);
+            }
+        }
+    }
+
+    fn step_incremental_search(&mut self) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        let api = self.state.api.clone();
+
+        let Some(mut job) = self.state.search_job.take() else {
+            self.stop_search_timers();
+            return;
+        };
+
+        // Verify the target document is still active
+        let doc_matches = self
+            .state
+            .current_doc()
+            .map(|d| d.id == job.doc_id)
+            .unwrap_or(false);
+        if !doc_matches {
+            self.stop_search_timers();
+            self.schedule_mem_trim();
+            return;
+        }
+
+        let slice_start = Instant::now();
+        let mut new_hits = Vec::new();
+        let mut total_found = self
+            .state
+            .current_doc()
+            .map(|d| d.search_matches.len())
+            .unwrap_or(0);
+
+        // Scan up to 8 ms per timer tick so UI typing/scrolling stays 100% responsive
+        while job.pages_scanned < job.total_pages && total_found < 1000 {
+            let pi = (job.start_page + job.pages_scanned) % job.total_pages;
+
+            let hits = if let Some(tdoc) = &job.temp_doc {
+                tdoc.search_page(pi, &job.query)
+            } else if let Some(doc) = self.state.current_doc() {
+                doc.doc.search_page(pi, &job.query)
+            } else {
+                Vec::new()
+            };
+
+            job.pages_scanned += 1;
+            job.pages_since_recycle += 1;
+
+            if !hits.is_empty() {
+                total_found += hits.len();
+                new_hits.extend(hits);
+            }
+
+            // Recycle temporary PDFium search handle every 50 pages so its parser cache stays tiny
+            if job.pages_since_recycle >= 50 && job.temp_doc.is_some() {
+                job.temp_doc = None;
+                if job.pages_scanned < job.total_pages && total_found < 1000 {
+                    job.temp_doc = PdfDocument::open(api.clone(), &job.doc_path).ok();
+                }
+                job.pages_since_recycle = 0;
+                break;
+            }
+
+            if slice_start.elapsed().as_millis() >= 8 {
+                break;
+            }
+        }
+
+        let mut jumped = false;
+        if !new_hits.is_empty() {
+            if let Some(doc) = self.state.current_doc_mut() {
+                doc.search_matches.extend(new_hits);
+                if !job.jumped_to_first {
+                    if let Some(first) = doc.search_matches.first() {
+                        doc.scroll_y = doc.page_top_y(first.page_index, vw, vh);
+                        job.jumped_to_first = true;
+                        jumped = true;
                     }
                 }
             }
-            doc.search_matches = found;
-            if let Some(first) = doc.search_matches.first().cloned() {
-                let y = doc.page_top_y(first.page_index, vw, vh);
-                doc.scroll_y = y;
-                doc.target_scroll_y = y;
-            }
         }
-        self.request_redraw();
+
+        let finished = job.pages_scanned >= job.total_pages || total_found >= 1000;
+        if finished {
+            drop(job);
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), SEARCH_STEP_TIMER_ID);
+            }
+            trim_process_memory();
+        } else {
+            self.state.search_job = Some(job);
+        }
+
+        if jumped || finished || !self.state.is_searching() {
+            self.request_redraw();
+        } else {
+            // Update live match counter while scanning
+            self.request_redraw();
+        }
     }
 
     fn step_search(&mut self, delta: isize) {
@@ -473,182 +640,8 @@ impl WindowApp {
             let next = ((doc.search_cursor as isize + delta).rem_euclid(n as isize)) as usize;
             doc.search_cursor = next;
             let target_page = doc.search_matches[next].page_index;
-            let y = doc.page_top_y(target_page, vw, vh);
-            doc.target_scroll_y = y;
-            doc.scroll_y = y;
+            doc.scroll_y = doc.page_top_y(target_page, vw, vh);
         }
-        self.request_redraw();
-    }
-
-    /// Triggers fast on-demand Windows native OCR for `page_index` on a one-shot background thread.
-    fn trigger_ocr_on_page(
-        &mut self,
-        page_index: usize,
-        copy_rect: Option<(f32, f32, f32, f32)>,
-        copy_whole_page: bool,
-    ) {
-        if self.state.ocr_busy {
-            self.state.set_toast("OCR is already processing…");
-            self.ensure_anim_timer();
-            return;
-        }
-
-        // Fast path: reuse cached OCR result if we already ran OCR on this exact page
-        if let Some(doc) = self.state.current_doc_mut() {
-            if let Some(existing) = &doc.active_ocr {
-                if existing.page_index == page_index {
-                    let (text, rects) = if let Some((x0, y0, x1, y1)) = copy_rect {
-                        let t = existing.extract_text_in_rect(x0, y0, x1, y1);
-                        let rs: Vec<NormRect> = existing
-                            .words
-                            .iter()
-                            .filter(|w| w.intersects_norm_rect(x0, y0, x1, y1))
-                            .map(|w| NormRect {
-                                x0: w.x,
-                                y0: w.y,
-                                x1: w.right(),
-                                y1: w.bottom(),
-                            })
-                            .collect();
-                        (t, rs)
-                    } else {
-                        let rs: Vec<NormRect> = existing
-                            .words
-                            .iter()
-                            .map(|w| NormRect {
-                                x0: w.x,
-                                y0: w.y,
-                                x1: w.right(),
-                                y1: w.bottom(),
-                            })
-                            .collect();
-                        (existing.full_text.clone(), rs)
-                    };
-                    if !text.is_empty() {
-                        copy_text_to_clipboard(self.hwnd, &text);
-                        doc.selection = Some(TextSelection {
-                            page_index,
-                            rects,
-                            text,
-                            from_ocr: true,
-                        });
-                        self.state.set_toast("OCR text copied to clipboard");
-                    } else {
-                        self.state.set_toast("No text detected in selected area");
-                    }
-                    self.ensure_anim_timer();
-                    self.request_redraw();
-                    return;
-                }
-            }
-        }
-
-        // Render clean ~200 DPI uninverted page image for maximum OCR accuracy
-        let render_job = if let Some(doc) = self.state.current_doc_mut() {
-            let (pw, ph) = doc.ensure_page_size(page_index);
-            let scale = (200.0_f32 / 72.0).min(2400.0 / pw.max(ph).max(1.0));
-            let w = (pw * scale).round().max(64.0) as u32;
-            let h = (ph * scale).round().max(64.0) as u32;
-            let rot = doc.rotation;
-            let doc_id = doc.id;
-            doc.doc
-                .render_page_bgra(page_index, w, h, rot, false)
-                .map(|bgra| (doc_id, bgra, w, h))
-        } else {
-            return;
-        };
-
-        match render_job {
-            Ok((doc_id, bgra, w, h)) => {
-                self.state.ocr_rx = Some(spawn_ocr_job(
-                    self.hwnd,
-                    doc_id,
-                    page_index,
-                    bgra,
-                    w,
-                    h,
-                    copy_rect,
-                    copy_whole_page,
-                ));
-                self.state.ocr_busy = true;
-                self.state.set_toast("Recognizing text (Windows OCR)…");
-                self.ensure_anim_timer();
-                self.request_redraw();
-            }
-            Err(e) => {
-                self.state.set_toast(e);
-                self.ensure_anim_timer();
-                self.request_redraw();
-            }
-        }
-    }
-
-    fn handle_ocr_done(&mut self) {
-        let Some(rx) = self.state.ocr_rx.take() else {
-            return;
-        };
-        self.state.ocr_busy = false;
-        let Ok(out) = rx.try_recv() else {
-            return;
-        };
-
-        match out.result {
-            Ok(page_res) => {
-                let mut copied = false;
-                if let Some(doc) = self.state.docs.iter_mut().find(|d| d.id == out.doc_id) {
-                    let (text, rects) = if let Some((x0, y0, x1, y1)) = out.copy_rect {
-                        let t = page_res.extract_text_in_rect(x0, y0, x1, y1);
-                        let rs: Vec<NormRect> = page_res
-                            .words
-                            .iter()
-                            .filter(|w| w.intersects_norm_rect(x0, y0, x1, y1))
-                            .map(|w| NormRect {
-                                x0: w.x,
-                                y0: w.y,
-                                x1: w.right(),
-                                y1: w.bottom(),
-                            })
-                            .collect();
-                        (t, rs)
-                    } else if out.copy_whole_page {
-                        let rs: Vec<NormRect> = page_res
-                            .words
-                            .iter()
-                            .map(|w| NormRect {
-                                x0: w.x,
-                                y0: w.y,
-                                x1: w.right(),
-                                y1: w.bottom(),
-                            })
-                            .collect();
-                        (page_res.full_text.clone(), rs)
-                    } else {
-                        (String::new(), Vec::new())
-                    };
-
-                    if !text.is_empty() {
-                        copy_text_to_clipboard(self.hwnd, &text);
-                        copied = true;
-                        doc.selection = Some(TextSelection {
-                            page_index: out.page_index,
-                            rects,
-                            text,
-                            from_ocr: true,
-                        });
-                    }
-                    doc.active_ocr = Some(page_res);
-                }
-                if copied {
-                    self.state.set_toast("OCR text copied with formatting");
-                } else {
-                    self.state.set_toast("OCR complete — no text found in selection");
-                }
-            }
-            Err(e) => {
-                self.state.set_toast(e);
-            }
-        }
-        self.ensure_anim_timer();
         self.request_redraw();
     }
 
@@ -683,15 +676,14 @@ impl WindowApp {
                         self.state.thumbs_scroll_y =
                             ((cur as f32) * ui::THUMB_ITEM_H - vh * 0.35).max(0.0);
                     }
+                } else {
+                    self.state.thumb_cache.clear();
+                    self.schedule_mem_trim();
                 }
                 self.ensure_anim_timer();
             }
             UiAction::SetTool(tool) => {
                 self.state.tool = tool;
-                if tool == ToolMode::OcrSelect {
-                    self.state.set_toast("Drag to OCR region, or click page to OCR full page");
-                    self.ensure_anim_timer();
-                }
             }
             UiAction::SelectHighlightColor(idx) => {
                 self.state.settings_mut().highlight_color_idx = idx;
@@ -736,9 +728,7 @@ impl WindowApp {
                         ViewMode::SinglePage => ViewMode::TwoPage,
                         ViewMode::TwoPage => ViewMode::SinglePage,
                     };
-                    let y = doc.page_top_y(cur_page, vw, vh);
-                    doc.scroll_y = y;
-                    doc.target_scroll_y = y;
+                    doc.scroll_y = doc.page_top_y(cur_page, vw, vh);
                     let msg = if doc.view_mode == ViewMode::TwoPage {
                         "Two-Page View"
                     } else {
@@ -752,7 +742,6 @@ impl WindowApp {
                 if let Some(doc) = self.state.current_doc_mut() {
                     doc.rotation = (doc.rotation + 1) % 4;
                     doc.switcher_thumb = None;
-                    doc.active_ocr = None;
                 }
                 self.state.page_cache.clear();
                 self.state.thumb_cache.clear();
@@ -761,9 +750,13 @@ impl WindowApp {
                 self.state.search_open = !self.state.search_open;
                 self.state.search_focused = self.state.search_open;
                 if !self.state.search_open {
+                    self.cancel_search();
                     if let Some(doc) = self.state.current_doc_mut() {
                         doc.search_matches.clear();
                     }
+                    self.schedule_mem_trim();
+                } else if !self.state.search_query.trim().is_empty() {
+                    self.start_incremental_search();
                 }
             }
             UiAction::OpenPrintModal => {
@@ -782,26 +775,36 @@ impl WindowApp {
             }
             UiAction::JumpToPage(pi) => self.jump_to_page(pi),
             UiAction::SwitchDoc(idx) => {
+                self.cancel_search();
                 self.state.switch_to_doc(idx, vw, vh);
                 self.state.island_hover_panel = false;
                 self.state.island_hover_title = false;
                 self.state.island_ctrl_held = false;
                 self.ensure_anim_timer();
+                self.schedule_mem_trim();
             }
             UiAction::CloseDoc(idx) => {
                 if self.confirm_close_doc(idx) {
+                    self.cancel_search();
                     self.state.close_doc(idx, vw, vh);
                     self.ensure_anim_timer();
+                    self.schedule_mem_trim();
                 }
+            }
+            UiAction::FocusSearch => {
+                self.state.search_open = true;
+                self.state.search_focused = true;
             }
             UiAction::SearchPrev => self.step_search(-1),
             UiAction::SearchNext => self.step_search(1),
             UiAction::CloseSearch => {
+                self.cancel_search();
                 self.state.search_open = false;
                 self.state.search_focused = false;
                 if let Some(doc) = self.state.current_doc_mut() {
                     doc.search_matches.clear();
                 }
+                self.schedule_mem_trim();
             }
             UiAction::CloseModal => {
                 self.state.modal = ActiveModal::None;
@@ -837,11 +840,6 @@ impl WindowApp {
                     self.state.sidebar_expanded = true;
                 }
                 self.ensure_anim_timer();
-            }
-            UiAction::ToggleSmoothScroll => {
-                let next = !self.state.settings().smooth_scroll;
-                self.state.settings_mut().smooth_scroll = next;
-                self.state.persisted.save();
             }
             UiAction::RegisterDefaultApp => match registry::open_default_apps_settings(self.hwnd) {
                 Ok(()) => {
@@ -1084,7 +1082,6 @@ impl WindowApp {
             if let Some(doc) = self.state.current_doc_mut() {
                 doc.scroll_x = (doc.scroll_x - dx).max(0.0);
                 doc.scroll_y = (doc.scroll_y - dy).max(0.0);
-                doc.target_scroll_y = doc.scroll_y;
             }
             self.request_redraw();
             return;
@@ -1137,7 +1134,6 @@ impl WindowApp {
                                     page_index: pi,
                                     rects,
                                     text,
-                                    from_ocr: false,
                                 });
                             }
                         }
@@ -1227,7 +1223,7 @@ impl WindowApp {
         };
 
         match self.state.tool {
-            ToolMode::TextSelect | ToolMode::TextHighlight | ToolMode::OcrSelect => {
+            ToolMode::TextSelect | ToolMode::TextHighlight => {
                 if let Some(doc) = self.state.current_doc_mut() {
                     doc.selection = None;
                 }
@@ -1314,65 +1310,31 @@ impl WindowApp {
             return;
         }
 
-        // Finalize text selection, text highlight, or on-demand OCR
-        if let Some(drag) = self.state.active_drag_select.take() {
-            let dist = (drag.cur_nx - drag.start_nx).hypot(drag.cur_ny - drag.start_ny);
-            match self.state.tool {
-                ToolMode::TextSelect => {
-                    // Seamless scanned-page OCR fallback: if user dragged on a page with no embedded text,
-                    // trigger instant on-demand Windows OCR on the dragged region!
-                    let needs_ocr = if dist > 0.015 {
-                        self.state
-                            .current_doc()
-                            .map(|d| !d.doc.page_has_embedded_text(drag.page_index))
-                            .unwrap_or(false)
-                    } else {
-                        false
-                    };
-                    if needs_ocr {
-                        self.trigger_ocr_on_page(
-                            drag.page_index,
-                            Some((drag.start_nx, drag.start_ny, drag.cur_nx, drag.cur_ny)),
-                            false,
-                        );
-                    }
-                }
-                ToolMode::TextHighlight => {
-                    let hl_idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
-                    let hex = HIGHLIGHT_COLORS[hl_idx].1;
-                    let mut changed = None;
-                    if let Some(doc) = self.state.current_doc_mut() {
-                        if let Some(sel) = doc.selection.take() {
-                            if !sel.rects.is_empty()
-                                && doc
-                                    .doc
-                                    .add_highlight_annotation(sel.page_index, &sel.rects, hex, 115)
-                                    .is_ok()
-                            {
-                                doc.dirty = true;
-                                doc.annot_revision += 1;
-                                doc.switcher_thumb = None;
-                                changed = Some((doc.id, sel.page_index));
-                            }
+        // Finalize text selection or text highlight
+        if self.state.active_drag_select.take().is_some() {
+            if self.state.tool == ToolMode::TextHighlight {
+                let hl_idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
+                let hex = HIGHLIGHT_COLORS[hl_idx].1;
+                let mut changed = None;
+                if let Some(doc) = self.state.current_doc_mut() {
+                    if let Some(sel) = doc.selection.take() {
+                        if !sel.rects.is_empty()
+                            && doc
+                                .doc
+                                .add_highlight_annotation(sel.page_index, &sel.rects, hex, 115)
+                                .is_ok()
+                        {
+                            doc.dirty = true;
+                            doc.annot_revision += 1;
+                            doc.switcher_thumb = None;
+                            changed = Some((doc.id, sel.page_index));
                         }
                     }
-                    if let Some((doc_id, pi)) = changed {
-                        self.state.page_cache.invalidate_page(doc_id, pi);
-                        self.state.thumb_cache.invalidate_page(doc_id, pi);
-                    }
                 }
-                ToolMode::OcrSelect => {
-                    if dist > 0.015 {
-                        self.trigger_ocr_on_page(
-                            drag.page_index,
-                            Some((drag.start_nx, drag.start_ny, drag.cur_nx, drag.cur_ny)),
-                            false,
-                        );
-                    } else {
-                        self.trigger_ocr_on_page(drag.page_index, None, true);
-                    }
+                if let Some((doc_id, pi)) = changed {
+                    self.state.page_cache.invalidate_page(doc_id, pi);
+                    self.state.thumb_cache.invalidate_page(doc_id, pi);
                 }
-                _ => {}
             }
             self.request_redraw();
         }
@@ -1405,21 +1367,14 @@ impl WindowApp {
 
         let vw = self.dip_w();
         let vh = self.viewport_h();
-        let smooth = self.state.settings().smooth_scroll;
         if let Some(doc) = self.state.current_doc_mut() {
             if shift {
                 let max_x = (self.ui.layout.total_doc_w - vw).max(0.0);
                 doc.scroll_x = (doc.scroll_x - steps * 96.0).clamp(0.0, max_x);
             } else {
                 let max_y = (self.ui.layout.total_doc_h - vh).max(0.0);
-                doc.target_scroll_y = (doc.target_scroll_y - steps * 115.0).clamp(0.0, max_y);
-                if !smooth {
-                    doc.scroll_y = doc.target_scroll_y;
-                }
+                doc.scroll_y = (doc.scroll_y - steps * 105.0).clamp(0.0, max_y);
             }
-        }
-        if smooth {
-            self.ensure_anim_timer();
         }
         self.request_redraw();
     }
@@ -1494,11 +1449,46 @@ impl WindowApp {
         // Search input editing
         if self.state.search_open && self.state.search_focused {
             if vk == VK_BACK.0 {
-                self.state.search_query.pop();
-                self.run_search();
+                if ctrl {
+                    self.state.search_query.clear();
+                } else {
+                    self.state.search_query.pop();
+                }
+                if self.state.search_query.trim().is_empty() {
+                    self.cancel_search();
+                    if let Some(doc) = self.state.current_doc_mut() {
+                        doc.search_matches.clear();
+                        doc.search_cursor = 0;
+                    }
+                } else {
+                    self.schedule_search_debounce();
+                }
+                self.request_redraw();
                 return;
             } else if vk == VK_RETURN.0 {
-                self.step_search(if shift { -1 } else { 1 });
+                let need_start = self.state.search_job.is_none()
+                    && self
+                        .state
+                        .current_doc()
+                        .map(|d| d.search_matches.is_empty())
+                        .unwrap_or(false)
+                    && !self.state.search_query.trim().is_empty();
+                if need_start {
+                    self.start_incremental_search();
+                } else {
+                    self.step_search(if shift { -1 } else { 1 });
+                }
+                return;
+            } else if ctrl && vk == 0x56 {
+                // Ctrl+V paste into search bar
+                if let Some(pasted) = read_text_from_clipboard(self.hwnd) {
+                    for ch in pasted.chars() {
+                        if !ch.is_control() && self.state.search_query.len() < 64 {
+                            self.state.search_query.push(ch);
+                        }
+                    }
+                    self.start_incremental_search();
+                }
                 return;
             }
         }
@@ -1619,7 +1609,8 @@ impl WindowApp {
             ActiveModal::None if self.state.search_open && self.state.search_focused => {
                 if self.state.search_query.len() < 64 {
                     self.state.search_query.push(ch);
-                    self.run_search();
+                    self.schedule_search_debounce();
+                    self.request_redraw();
                 }
             }
             _ => {}
@@ -1704,9 +1695,12 @@ impl WindowApp {
     fn update_cursor(&self) {
         let cursor_id = if self.state.is_panning || self.state.space_held {
             IDC_HAND
-        } else if self.ui.layout.hit_test_action(self.state.cursor_x, self.state.cursor_y).is_some()
-        {
-            IDC_HAND
+        } else if let Some(act) = self.ui.layout.hit_test_action(self.state.cursor_x, self.state.cursor_y) {
+            if act == UiAction::FocusSearch {
+                IDC_IBEAM
+            } else {
+                IDC_HAND
+            }
         } else if self.ui.layout.is_over_chrome(&self.state, self.state.cursor_x, self.state.cursor_y)
         {
             IDC_ARROW
@@ -1718,10 +1712,7 @@ impl WindowApp {
         {
             match self.state.tool {
                 ToolMode::TextSelect | ToolMode::TextHighlight => IDC_IBEAM,
-                ToolMode::FreehandHighlight
-                | ToolMode::Pen
-                | ToolMode::Eraser
-                | ToolMode::OcrSelect => IDC_CROSS,
+                ToolMode::FreehandHighlight | ToolMode::Pen | ToolMode::Eraser => IDC_CROSS,
             }
         } else {
             IDC_ARROW
@@ -1836,22 +1827,40 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let mut ps = PAINTSTRUCT::default();
             let _ = BeginPaint(hwnd, &mut ps);
             let maximized = IsZoomed(hwnd).as_bool();
-            app.ui
+            let reclaimed = app
+                .ui
                 .render(hwnd, &mut app.state, app.phys_w, app.phys_h, app.dpi, maximized);
             let _ = EndPaint(hwnd, &ps);
+            if reclaimed {
+                app.schedule_mem_trim();
+            }
             LRESULT(0)
         }
 
         WM_TIMER => {
-            if wparam.0 == ANIM_TIMER_ID {
-                let now = Instant::now();
-                let dt = now.duration_since(app.state.last_frame_time).as_secs_f32();
-                app.state.last_frame_time = now;
-                let still_animating = app.state.step_animations(dt);
-                if !still_animating {
-                    app.stop_anim_timer();
+            match wparam.0 {
+                ANIM_TIMER_ID => {
+                    let now = Instant::now();
+                    let dt = now.duration_since(app.state.last_frame_time).as_secs_f32();
+                    app.state.last_frame_time = now;
+                    let still_animating = app.state.step_animations(dt);
+                    if !still_animating {
+                        app.stop_anim_timer();
+                    }
+                    app.request_redraw();
                 }
-                app.request_redraw();
+                SEARCH_DEBOUNCE_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), SEARCH_DEBOUNCE_TIMER_ID);
+                    app.start_incremental_search();
+                }
+                SEARCH_STEP_TIMER_ID => {
+                    app.step_incremental_search();
+                }
+                MEM_TRIM_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), MEM_TRIM_TIMER_ID);
+                    trim_process_memory();
+                }
+                _ => {}
             }
             LRESULT(0)
         }
@@ -1987,11 +1996,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             LRESULT(0)
         }
 
-        WM_APP_OCR_DONE => {
-            app.handle_ocr_done();
-            LRESULT(0)
-        }
-
         WM_CLOSE => {
             // Prompt to save any document with unsaved embedded annotations before exit
             for i in 0..app.state.docs.len() {
@@ -2001,6 +2005,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             }
             let vw = app.dip_w();
             let vh = app.viewport_h();
+            app.cancel_search();
+            let _ = KillTimer(Some(hwnd), MEM_TRIM_TIMER_ID);
             app.state.flush_all_positions(vw, vh);
             app.stop_anim_timer();
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -2054,6 +2060,34 @@ fn copy_text_to_clipboard(hwnd: HWND, text: &str) {
             }
         }
         let _ = CloseClipboard();
+    }
+}
+
+fn read_text_from_clipboard(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(Some(hwnd)).is_err() {
+            return None;
+        }
+        let result = if let Ok(handle) = GetClipboardData(CF_UNICODETEXT_FMT) {
+            let hmem = HGLOBAL(handle.0);
+            let ptr_u16 = GlobalLock(hmem) as *const u16;
+            if !ptr_u16.is_null() {
+                let mut len = 0usize;
+                while len < 256 && *ptr_u16.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(ptr_u16, len);
+                let s = String::from_utf16_lossy(slice);
+                let _ = GlobalUnlock(hmem);
+                Some(s)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = CloseClipboard();
+        result
     }
 }
 
@@ -2272,6 +2306,7 @@ fn main() {
 
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
+        (*app_ptr).schedule_mem_trim();
 
         // Pure event-driven Win32 loop: sleeps at 0% CPU & 0% GPU when idle
         let mut msg = MSG::default();

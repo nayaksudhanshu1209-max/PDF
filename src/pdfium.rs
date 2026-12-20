@@ -169,7 +169,6 @@ pub struct PdfiumApi {
 
     text_load_page: unsafe extern "C" fn(FpdfPage) -> FpdfTextPage,
     text_close_page: unsafe extern "C" fn(FpdfTextPage),
-    text_count_chars: unsafe extern "C" fn(FpdfTextPage) -> c_int,
     text_get_char_index_at_pos:
         unsafe extern "C" fn(FpdfTextPage, c_double, c_double, c_double, c_double) -> c_int,
     text_get_text: unsafe extern "C" fn(FpdfTextPage, c_int, c_int, *mut u16) -> c_int,
@@ -257,7 +256,6 @@ impl PdfiumApi {
 
                 text_load_page: load_sym(&lib, b"FPDFText_LoadPage\0")?,
                 text_close_page: load_sym(&lib, b"FPDFText_ClosePage\0")?,
-                text_count_chars: load_sym(&lib, b"FPDFText_CountChars\0")?,
                 text_get_char_index_at_pos: load_sym(&lib, b"FPDFText_GetCharIndexAtPos\0")?,
                 text_get_text: load_sym(&lib, b"FPDFText_GetText\0")?,
                 text_count_rects: load_sym(&lib, b"FPDFText_CountRects\0")?,
@@ -531,29 +529,6 @@ impl PdfDocument {
         }
 
         Ok(buf)
-    }
-
-    /// Returns true if the page contains an embedded PDF text layer (false indicates a scanned image page).
-    pub fn page_has_embedded_text(&self, page_index: usize) -> bool {
-        if page_index >= self.page_count {
-            return false;
-        }
-        unsafe {
-            let page = (self.api.load_page)(self.handle, page_index as c_int);
-            if page.is_null() {
-                return false;
-            }
-            let text_page = (self.api.text_load_page)(page);
-            let count = if text_page.is_null() {
-                0
-            } else {
-                let c = (self.api.text_count_chars)(text_page);
-                (self.api.text_close_page)(text_page);
-                c
-            };
-            (self.api.close_page)(page);
-            count > 2
-        }
     }
 
     /// Extracts selected embedded text and normalized highlight rectangles between two unrotated
