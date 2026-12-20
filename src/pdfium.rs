@@ -458,21 +458,23 @@ impl PdfDocument {
         Ok(buf)
     }
 
-    /// Renders only a clipped sub-rectangle (`tile_x`, `tile_y`, `tile_w`, `tile_h`) of a page
-    /// whose full virtual size is `(full_w, full_h)`. Uses `FPDF_RenderPageBitmap` with negative
-    /// device offsets so pages are ALWAYS upright across all 4 rotations while keeping RAM tiny.
-    pub fn render_page_tile_bgra(
+    /// Renders a clipped sub-rectangle (`tile_x`, `tile_y`, `tile_w`, `tile_h`) of a page whose
+    /// full pixel size is `(full_w, full_h)` into a caller-owned reusable `buf` (zero heap churn).
+    /// Uses `FPDF_RenderPageBitmap` with negative device offsets so pages are ALWAYS upright.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_page_tile_bgra_into(
         &self,
         page_index: usize,
-        full_w: f32,
-        full_h: f32,
+        full_w: u32,
+        full_h: u32,
         tile_x: i32,
         tile_y: i32,
         tile_w: u32,
         tile_h: u32,
         rotation_quadrants: u8,
-    ) -> Result<Vec<u8>, String> {
-        if page_index >= self.page_count || tile_w == 0 || tile_h == 0 {
+        buf: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if page_index >= self.page_count || tile_w == 0 || tile_h == 0 || full_w == 0 || full_h == 0 {
             return Err("Invalid tile render arguments.".to_string());
         }
         let page = unsafe { (self.api.load_page)(self.handle, page_index as c_int) };
@@ -481,7 +483,9 @@ impl PdfDocument {
         }
 
         let stride = (tile_w as usize) * 4;
-        let mut buf = vec![0xFFu8; stride * (tile_h as usize)];
+        let needed = stride * (tile_h as usize);
+        buf.clear();
+        buf.resize(needed, 0xFF);
 
         unsafe {
             let bmp = (self.api.bitmap_create_ex)(
@@ -501,8 +505,8 @@ impl PdfDocument {
                 page,
                 -tile_x,
                 -tile_y,
-                full_w.round().max(1.0) as c_int,
-                full_h.round().max(1.0) as c_int,
+                full_w as c_int,
+                full_h as c_int,
                 (rotation_quadrants % 4) as c_int,
                 FPDF_ANNOT | FPDF_LCD_TEXT,
             );
@@ -510,7 +514,7 @@ impl PdfDocument {
             (self.api.close_page)(page);
         }
 
-        Ok(buf)
+        Ok(())
     }
 
     /// Maps an unrotated top-left normalized point `(nx, ny) ∈ [0, 1]^2` into exact PDF user-space

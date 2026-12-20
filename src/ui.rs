@@ -205,6 +205,7 @@ pub struct UiRenderer {
     fmt_heading: IDWriteTextFormat,
     fmt_mono: IDWriteTextFormat,
 
+    scratch_bgra: Vec<u8>,
     pub layout: FrameLayout,
 }
 
@@ -332,6 +333,7 @@ impl UiRenderer {
                 fmt_small_right,
                 fmt_heading,
                 fmt_mono,
+                scratch_bgra: Vec::new(),
                 layout: FrameLayout::default(),
             })
         }
@@ -392,8 +394,13 @@ impl UiRenderer {
         for doc in &mut state.docs {
             doc.switcher_thumb = None;
         }
+        self.release_scratch_buffer();
         self.brush = None;
         self.rt = None;
+    }
+
+    pub fn release_scratch_buffer(&mut self) {
+        self.scratch_bgra = Vec::new();
     }
 
     fn upload_bitmap(rt: &ID2D1HwndRenderTarget, bgra: &[u8], w: u32, h: u32) -> Option<ID2D1Bitmap> {
@@ -456,8 +463,9 @@ impl UiRenderer {
         self.layout.modal_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
 
         // Compute visible PDF pages before entering D2D draw pass
+        let api_clone = state.api.clone();
         let (visible_pages, total_h, total_w) = if let Some(doc) = state.current_doc_mut() {
-            let (pages, th, tw) = doc.compute_visible_layout(win_w, viewport_h);
+            let (pages, th, tw) = doc.compute_visible_layout(&api_clone, win_w, viewport_h);
             let max_sy = (th - viewport_h).max(0.0);
             let max_sx = (tw - win_w).max(0.0);
             doc.scroll_y = doc.scroll_y.clamp(0.0, max_sy);
@@ -573,21 +581,28 @@ impl UiRenderer {
             }
         }
 
-        // Evict off-screen page bitmaps and recycle clean PDFium handles to keep RAM ~10-15 MB
+        // Evict off-screen page bitmaps (and stale-zoom tiles once settled) & recycle PDFium periodically
         if !state.docs.is_empty() {
             let active_idx = state.active_doc;
             let doc_id = state.docs[active_idx].id;
-            let vis_ids: Vec<usize> = self
+            let eff_dpi_scale = scale_dpi.min(1.25);
+            let vis_dims: Vec<(usize, u32, u32)> = self
                 .layout
                 .visible_pages
                 .iter()
-                .map(|p| p.page_index)
+                .map(|p| {
+                    let fw = (p.w * eff_dpi_scale).round().max(1.0) as u32;
+                    let fh = (p.h * eff_dpi_scale).round().max(1.0) as u32;
+                    (p.page_index, fw, fh)
+                })
                 .collect();
-            if state.page_cache.retain_pages(doc_id, &vis_ids) {
+            if state
+                .page_cache
+                .retain_visible(doc_id, &vis_dims, !state.zoom_settling)
+            {
                 reclaimed_mem = true;
             }
-            let api = state.api.clone();
-            if state.docs[active_idx].recycle_handle_if_needed(api, 14) {
+            if state.docs[active_idx].recycle_handle_if_needed(24) {
                 reclaimed_mem = true;
             }
         }
@@ -632,137 +647,160 @@ impl UiRenderer {
             brush.SetColor(&palette.page_shadow.to_d2d());
             rt.FillRoundedRectangle(&shadow_rect, brush);
 
-            // Cap render DPI slightly on very high-DPI screens so single bitmaps stay <= ~4.5 MB
-            let eff_dpi_scale = scale_dpi.min(1.5);
+            // Fixed-grid strip/tile rendering: tile coordinates are 100% invariant under scrolling
+            // so normal scroll ticks hit 100% cache with ~0% CPU/GPU usage, while keeping total
+            // cached bitmaps <= ~4.5 MB even at 500% zoom or on 10,000-page PDFs.
+            let eff_dpi_scale = scale_dpi.min(1.25);
             let full_px_w = (p.w * eff_dpi_scale).round().max(1.0) as u32;
             let full_px_h = (p.h * eff_dpi_scale).round().max(1.0) as u32;
-            // Switch to visible-only clipped tile rendering above ~1.15M pixels (~4.4 MB)
-            let use_tiles = (full_px_w as u64) * (full_px_h as u64) > 1_150_000;
 
-            if !use_tiles {
-                let key = CacheKey {
+            // Fill soft page background first in case a tile hasn't painted yet
+            brush.SetColor(&palette.surface.to_d2d());
+            rt.FillRectangle(&page_rect, brush);
+
+            let mut drew_zoom_preview = false;
+            if state.zoom_settling {
+                let fallbacks = state.page_cache.fallback_tiles_for_page(
                     doc_id,
-                    page_index: p.page_index,
-                    width: full_px_w,
-                    height: full_px_h,
-                    tile_x: 0,
-                    tile_y: 0,
-                    rotation,
-                    color_mode_tag: color_tag,
-                    annot_revision: annot_rev,
-                };
-                let bmp = if let Some(cached) = state.page_cache.get(&key) {
-                    Some(cached)
-                } else if let Ok(mut bgra) = state.docs[active_idx].doc.render_page_bgra(
                     p.page_index,
-                    full_px_w,
-                    full_px_h,
                     rotation,
-                    false,
-                ) {
-                    state.docs[active_idx].pages_rendered_since_recycle += 1;
-                    apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
-                    if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, full_px_w, full_px_h) {
-                        state.page_cache.insert(key, uploaded.clone(), full_px_w, full_px_h);
-                        Some(uploaded)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some(bitmap) = bmp {
-                    rt.DrawBitmap(
-                        &bitmap,
-                        Some(&page_rect),
-                        1.0,
-                        D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                        None,
-                    );
-                } else {
-                    brush.SetColor(&palette.surface.to_d2d());
-                    rt.FillRectangle(&page_rect, brush);
-                }
-            } else {
-                // Clipped visible-region tile render at extreme zoom (prevents 60+ MB bitmap allocations)
-                let vis_l = sx.max(0.0);
-                let vis_t = sy.max(top_offset);
-                let vis_r = (sx + p.w).min(win_w);
-                let vis_b = (sy + p.h).min(win_h);
-                if vis_r > vis_l + 1.0 && vis_b > vis_t + 1.0 {
-                    // Cap tile pixel budget to <= 1.25M pixels (~4.8 MB) even on 4K displays
-                    let raw_vis_w = ((vis_r - vis_l) * eff_dpi_scale).max(1.0);
-                    let raw_vis_h = ((vis_b - vis_t) * eff_dpi_scale).max(1.0);
-                    let tile_budget_scale = if raw_vis_w * raw_vis_h > 1_250_000.0 {
-                        (1_250_000.0 / (raw_vis_w * raw_vis_h)).sqrt()
-                    } else {
-                        1.0
-                    };
-                    let t_scale = eff_dpi_scale * tile_budget_scale;
-                    let t_full_w = (p.w * t_scale).round().max(1.0);
-                    let t_full_h = (p.h * t_scale).round().max(1.0);
-
-                    // Quantize tile origin to 64px grid so scrolling reuses cached tiles smoothly
-                    let raw_tx = ((vis_l - sx) * t_scale).floor().max(0.0) as i32;
-                    let raw_ty = ((vis_t - sy) * t_scale).floor().max(0.0) as i32;
-                    let tile_x = (raw_tx / 64) * 64;
-                    let tile_y = (raw_ty / 64) * 64;
-                    let tile_w = ((((vis_r - sx) * t_scale).ceil() as i32 - tile_x)
-                        .clamp(1, (t_full_w as i32 - tile_x).max(1))) as u32;
-                    let tile_h = ((((vis_b - sy) * t_scale).ceil() as i32 - tile_y)
-                        .clamp(1, (t_full_h as i32 - tile_y).max(1))) as u32;
-
-                    let key = CacheKey {
-                        doc_id,
-                        page_index: p.page_index,
-                        width: tile_w,
-                        height: tile_h,
-                        tile_x,
-                        tile_y,
-                        rotation,
-                        color_mode_tag: color_tag,
-                        annot_revision: annot_rev,
-                    };
-
-                    let bmp = if let Some(cached) = state.page_cache.get(&key) {
-                        Some(cached)
-                    } else if let Ok(mut bgra) = state.docs[active_idx].doc.render_page_tile_bgra(
-                        p.page_index,
-                        t_full_w,
-                        t_full_h,
-                        tile_x,
-                        tile_y,
-                        tile_w,
-                        tile_h,
-                        rotation,
-                    ) {
-                        state.docs[active_idx].pages_rendered_since_recycle += 1;
-                        apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
-                        if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tile_w, tile_h) {
-                            state.page_cache.insert(key, uploaded.clone(), tile_w, tile_h);
-                            Some(uploaded)
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-
-                    let dest = mk_rect(
-                        sx + (tile_x as f32) / t_scale,
-                        sy + (tile_y as f32) / t_scale,
-                        sx + ((tile_x as f32) + (tile_w as f32)) / t_scale,
-                        sy + ((tile_y as f32) + (tile_h as f32)) / t_scale,
-                    );
-                    if let Some(bitmap) = bmp {
+                    color_tag,
+                    annot_rev,
+                );
+                if !fallbacks.is_empty() {
+                    for (fk, fbmp) in fallbacks {
+                        let inv_fw = 1.0 / (fk.full_w.max(1) as f32);
+                        let inv_fh = 1.0 / (fk.full_h.max(1) as f32);
+                        let dest = mk_rect(
+                            sx + (fk.tile_x as f32) * inv_fw * p.w,
+                            sy + (fk.tile_y as f32) * inv_fh * p.h,
+                            sx + ((fk.tile_x as f32) + (fk.width as f32)) * inv_fw * p.w,
+                            sy + ((fk.tile_y as f32) + (fk.height as f32)) * inv_fh * p.h,
+                        );
                         rt.DrawBitmap(
-                            &bitmap,
+                            &fbmp,
                             Some(&dest),
                             1.0,
                             D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                             None,
                         );
+                    }
+                    drew_zoom_preview = true;
+                }
+            }
+
+            if !drew_zoom_preview {
+                let vis_l = sx.max(0.0);
+                let vis_t = sy.max(top_offset);
+                let vis_r = (sx + p.w).min(win_w);
+                let vis_b = (sy + p.h).min(win_h);
+
+                if vis_r > vis_l + 0.5 && vis_b > vis_t + 0.5 {
+                    let tile_w_step: u32 = if full_px_w <= 1280 { full_px_w } else { 512 };
+                    let tile_h_step: u32 = 256;
+
+                    let vis_px_l = (((vis_l - sx) * eff_dpi_scale).floor().max(0.0) as u32)
+                        .min(full_px_w.saturating_sub(1));
+                    let vis_px_t = (((vis_t - sy) * eff_dpi_scale).floor().max(0.0) as u32)
+                        .min(full_px_h.saturating_sub(1));
+                    let vis_px_r = (((vis_r - sx) * eff_dpi_scale).ceil().max(1.0) as u32)
+                        .min(full_px_w);
+                    let vis_px_b = (((vis_b - sy) * eff_dpi_scale).ceil().max(1.0) as u32)
+                        .min(full_px_h);
+
+                    let col_start = vis_px_l / tile_w_step.max(1);
+                    let col_end = (vis_px_r.saturating_sub(1)) / tile_w_step.max(1);
+                    let row_start = vis_px_t / tile_h_step;
+                    let row_end = (vis_px_b.saturating_sub(1)) / tile_h_step;
+
+                    let inv_fw = 1.0 / (full_px_w as f32);
+                    let inv_fh = 1.0 / (full_px_h as f32);
+                    let api = state.api.clone();
+
+                    for row in row_start..=row_end {
+                        let ty = row * tile_h_step;
+                        let th = (full_px_h.saturating_sub(ty)).min(tile_h_step);
+                        if th == 0 {
+                            continue;
+                        }
+                        for col in col_start..=col_end {
+                            let tx = col * tile_w_step;
+                            let tw = (full_px_w.saturating_sub(tx)).min(tile_w_step);
+                            if tw == 0 {
+                                continue;
+                            }
+
+                            let key = CacheKey {
+                                doc_id,
+                                page_index: p.page_index,
+                                full_w: full_px_w,
+                                full_h: full_px_h,
+                                width: tw,
+                                height: th,
+                                tile_x: tx as i32,
+                                tile_y: ty as i32,
+                                rotation,
+                                color_mode_tag: color_tag,
+                                annot_revision: annot_rev,
+                            };
+
+                            let bmp = if let Some(cached) = state.page_cache.get(&key) {
+                                Some(cached)
+                            } else {
+                                let render_ok = if let Ok(pdf) =
+                                    state.docs[active_idx].ensure_doc(&api)
+                                {
+                                    pdf.render_page_tile_bgra_into(
+                                        p.page_index,
+                                        full_px_w,
+                                        full_px_h,
+                                        tx as i32,
+                                        ty as i32,
+                                        tw,
+                                        th,
+                                        rotation,
+                                        &mut self.scratch_bgra,
+                                    )
+                                    .is_ok()
+                                } else {
+                                    false
+                                };
+                                if render_ok {
+                                    state.docs[active_idx].strips_rendered_since_recycle += 1;
+                                    apply_pdf_color_mode(
+                                        &mut self.scratch_bgra,
+                                        pdf_color_mode,
+                                        palette.is_dark,
+                                    );
+                                    if let Some(uploaded) =
+                                        Self::upload_bitmap(rt, &self.scratch_bgra, tw, th)
+                                    {
+                                        state.page_cache.insert(key, uploaded.clone(), tw, th);
+                                        Some(uploaded)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some(bitmap) = bmp {
+                                let dest = mk_rect(
+                                    sx + (tx as f32) * inv_fw * p.w,
+                                    sy + (ty as f32) * inv_fh * p.h,
+                                    sx + ((tx + tw) as f32) * inv_fw * p.w,
+                                    sy + ((ty + th) as f32) * inv_fh * p.h,
+                                );
+                                rt.DrawBitmap(
+                                    &bitmap,
+                                    Some(&dest),
+                                    1.0,
+                                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                                    None,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -1784,10 +1822,11 @@ impl UiRenderer {
                 rt.DrawRoundedRectangle(&card_rr, brush, 1.5, None);
             }
 
-            // Lazily render compact thumbnail bitmap into the 1 MB thumb_cache
-            let (pw, ph) = state.docs[active_idx].ensure_page_size(pi);
-            let max_tw = 96.0f32;
-            let max_th = 112.0f32;
+            // Lazily render compact thumbnail bitmap into the 768 KB thumb_cache
+            let api = state.api.clone();
+            let (pw, ph) = state.docs[active_idx].ensure_page_size(&api, pi);
+            let max_tw = 88.0f32;
+            let max_th = 104.0f32;
             let sc = (max_tw / pw.max(1.0)).min(max_th / ph.max(1.0));
             let tw = (pw * sc).round().max(16.0) as u32;
             let th = (ph * sc).round().max(16.0) as u32;
@@ -1795,6 +1834,8 @@ impl UiRenderer {
             let key = CacheKey {
                 doc_id,
                 page_index: pi,
+                full_w: tw,
+                full_h: th,
                 width: tw,
                 height: th,
                 tile_x: -1,
@@ -1806,21 +1847,35 @@ impl UiRenderer {
 
             let bmp = if let Some(cached) = state.thumb_cache.get(&key) {
                 Some(cached)
-            } else if let Ok(mut bgra) =
-                state.docs[active_idx]
-                    .doc
-                    .render_page_bgra(pi, tw, th, rotation, false)
-            {
-                state.docs[active_idx].pages_rendered_since_recycle += 1;
-                apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
-                if let Some(uploaded) = Self::upload_bitmap(rt, &bgra, tw, th) {
-                    state.thumb_cache.insert(key, uploaded.clone(), tw, th);
-                    Some(uploaded)
+            } else {
+                let render_ok = if let Ok(pdf) = state.docs[active_idx].ensure_doc(&api) {
+                    pdf.render_page_tile_bgra_into(
+                        pi,
+                        tw,
+                        th,
+                        0,
+                        0,
+                        tw,
+                        th,
+                        rotation,
+                        &mut self.scratch_bgra,
+                    )
+                    .is_ok()
+                } else {
+                    false
+                };
+                if render_ok {
+                    state.docs[active_idx].strips_rendered_since_recycle += 1;
+                    apply_pdf_color_mode(&mut self.scratch_bgra, pdf_color_mode, palette.is_dark);
+                    if let Some(uploaded) = Self::upload_bitmap(rt, &self.scratch_bgra, tw, th) {
+                        state.thumb_cache.insert(key, uploaded.clone(), tw, th);
+                        Some(uploaded)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                None
             };
 
             let disp_sc = (132.0 / (tw as f32).max(1.0)).min(126.0 / (th as f32).max(1.0));
@@ -1963,17 +2018,38 @@ impl UiRenderer {
                 rt.DrawRoundedRectangle(&card_rr, brush, 1.0, None);
             }
 
-            // Lazily render & cache a single tiny ~120x136 thumbnail per open PDF (~65 KB each)
+            // Lazily render & cache a single tiny ~72x88 thumbnail (~25 KB) per open PDF
             if state.docs[idx].switcher_thumb.is_none() && state.docs[idx].page_count() > 0 {
+                let api = state.api.clone();
                 let pi = state.docs[idx].current_page_index(win_w, 800.0);
-                let (pw, ph) = state.docs[idx].ensure_page_size(pi);
-                let sc = (88.0 / pw.max(1.0)).min(100.0 / ph.max(1.0));
+                let (pw, ph) = state.docs[idx].ensure_page_size(&api, pi);
+                let sc = (72.0 / pw.max(1.0)).min(88.0 / ph.max(1.0));
                 let tw = (pw * sc).round().max(16.0) as u32;
                 let th = (ph * sc).round().max(16.0) as u32;
                 let rot = state.docs[idx].rotation;
-                if let Ok(mut bgra) = state.docs[idx].doc.render_page_bgra(pi, tw, th, rot, false) {
-                    apply_pdf_color_mode(&mut bgra, pdf_color_mode, palette.is_dark);
-                    state.docs[idx].switcher_thumb = Self::upload_bitmap(rt, &bgra, tw, th);
+                let ok = if let Ok(pdf) = state.docs[idx].ensure_doc(&api) {
+                    pdf.render_page_tile_bgra_into(
+                        pi,
+                        tw,
+                        th,
+                        0,
+                        0,
+                        tw,
+                        th,
+                        rot,
+                        &mut self.scratch_bgra,
+                    )
+                    .is_ok()
+                } else {
+                    false
+                };
+                if ok {
+                    apply_pdf_color_mode(&mut self.scratch_bgra, pdf_color_mode, palette.is_dark);
+                    state.docs[idx].switcher_thumb = Self::upload_bitmap(rt, &self.scratch_bgra, tw, th);
+                }
+                // Re-park background PDFs immediately so Dynamic Island keeps 0 MB PDFium overhead
+                if idx != state.active_doc {
+                    state.docs[idx].park_handle();
                 }
             }
 

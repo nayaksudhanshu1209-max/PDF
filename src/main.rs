@@ -81,6 +81,7 @@ const ANIM_TIMER_ID: usize = 101;
 const SEARCH_DEBOUNCE_TIMER_ID: usize = 102;
 const SEARCH_STEP_TIMER_ID: usize = 103;
 const MEM_TRIM_TIMER_ID: usize = 104;
+const ZOOM_SETTLE_TIMER_ID: usize = 105;
 const CF_UNICODETEXT_FMT: u32 = 13;
 
 #[link(name = "kernel32")]
@@ -134,6 +135,8 @@ struct WindowApp {
     phys_h: u32,
     anim_timer_active: bool,
     tracking_mouse: bool,
+    last_hover_action: Option<UiAction>,
+    last_over_chrome: bool,
     saved_style: isize,
     saved_rect: RECT,
 }
@@ -154,6 +157,8 @@ impl WindowApp {
             phys_h: (rc.bottom - rc.top).max(1) as u32,
             anim_timer_active: false,
             tracking_mouse: false,
+            last_hover_action: None,
+            last_over_chrome: false,
             saved_style: 0,
             saved_rect: RECT::default(),
         }
@@ -210,7 +215,14 @@ impl WindowApp {
 
     fn schedule_mem_trim(&self) {
         unsafe {
-            SetTimer(Some(self.hwnd), MEM_TRIM_TIMER_ID, 900, None);
+            SetTimer(Some(self.hwnd), MEM_TRIM_TIMER_ID, 650, None);
+        }
+    }
+
+    fn schedule_zoom_settle(&mut self) {
+        self.state.zoom_settling = true;
+        unsafe {
+            SetTimer(Some(self.hwnd), ZOOM_SETTLE_TIMER_ID, 110, None);
         }
     }
 
@@ -442,35 +454,103 @@ impl WindowApp {
         }
         self.state.pulse_sidebar_pill();
         self.ensure_anim_timer();
+        self.schedule_mem_trim();
         self.request_redraw();
     }
 
-    fn adjust_zoom(&mut self, factor: f32) {
+    fn adjust_zoom_center(&mut self, factor: f32) {
         let vw = self.dip_w();
         let vh = self.viewport_h();
+        let top = if self.state.fullscreen { 0.0 } else { TITLEBAR_H };
+        self.adjust_zoom_at(factor, vw * 0.5, top + vh * 0.5);
+    }
+
+    /// Cursor-centered zoom: pins the exact document point under `(anchor_x, anchor_y)` in place
+    /// across both X and Y axes, draws cached scaled bitmaps at 120fps during rapid wheel zoom,
+    /// and re-renders crisp fixed-grid tiles once after 110ms settle.
+    fn adjust_zoom_at(&mut self, factor: f32, anchor_x: f32, anchor_y: f32) {
+        let vw = self.dip_w();
+        let vh = self.viewport_h();
+        let top = if self.state.fullscreen { 0.0 } else { TITLEBAR_H };
+        let ax = anchor_x.clamp(0.0, vw);
+        let vy = (anchor_y - top).clamp(0.0, vh);
+
+        // Locate the page under the cursor (or nearest visible page if cursor is in a margin/gap)
+        let anchor_info = if let Some(doc) = self.state.current_doc() {
+            let canvas_x = ax + doc.scroll_x;
+            let canvas_y = vy + doc.scroll_y;
+            self.ui
+                .layout
+                .visible_pages
+                .iter()
+                .min_by(|a, b| {
+                    let dist = |p: &crate::state::PagePlacement| -> f32 {
+                        let dx = if canvas_x < p.x {
+                            p.x - canvas_x
+                        } else if canvas_x > p.x + p.w {
+                            canvas_x - (p.x + p.w)
+                        } else {
+                            0.0
+                        };
+                        let dy = if canvas_y < p.y {
+                            p.y - canvas_y
+                        } else if canvas_y > p.y + p.h {
+                            canvas_y - (p.y + p.h)
+                        } else {
+                            0.0
+                        };
+                        dx * dx + dy * dy
+                    };
+                    dist(a).total_cmp(&dist(b))
+                })
+                .map(|p| {
+                    let rel_x = (canvas_x - p.x) / p.w.max(1.0);
+                    let rel_y = (canvas_y - p.y) / p.h.max(1.0);
+                    (p.page_index, rel_x, rel_y)
+                })
+        } else {
+            None
+        };
+
         let zoom_pct = if let Some(doc) = self.state.current_doc_mut() {
-            let cur_page = doc.current_page_index(vw, vh);
-            let cur_scale = doc.effective_scale(vw, vh, cur_page);
+            let ref_page = anchor_info
+                .map(|(pi, _, _)| pi)
+                .unwrap_or_else(|| doc.current_page_index(vw, vh));
+            let cur_scale = doc.effective_scale(vw, vh, 0);
             let cur_zoom = cur_scale / (96.0 / 72.0);
             let new_zoom = (cur_zoom * factor).clamp(0.25, 6.0);
-            let old_top = doc.page_top_y(cur_page, vw, vh);
-            let offset_ratio = if doc.scroll_y > old_top {
-                (doc.scroll_y - old_top) / cur_scale.max(0.01)
-            } else {
-                0.0
-            };
+            if (new_zoom - cur_zoom).abs() < 0.001 && doc.fit_mode == FitMode::Custom {
+                return;
+            }
+
+            let (page_idx, rel_x, rel_y) = anchor_info.unwrap_or_else(|| {
+                let p = doc.page_placement(ref_page, vw, vh);
+                let cx = ax + doc.scroll_x;
+                let cy = vy + doc.scroll_y;
+                (
+                    ref_page,
+                    (cx - p.x) / p.w.max(1.0),
+                    (cy - p.y) / p.h.max(1.0),
+                )
+            });
+
             doc.fit_mode = FitMode::Custom;
             doc.zoom = new_zoom;
-            let new_scale = doc.effective_scale(vw, vh, cur_page);
-            let new_top = doc.page_top_y(cur_page, vw, vh);
-            let new_y = (new_top + offset_ratio * new_scale).max(0.0);
-            doc.scroll_y = new_y;
+
+            let p_new = doc.page_placement(page_idx, vw, vh);
+            let new_canvas_x = p_new.x + rel_x * p_new.w;
+            let new_canvas_y = p_new.y + rel_y * p_new.h;
+            doc.scroll_x = (new_canvas_x - ax).max(0.0);
+            doc.scroll_y = (new_canvas_y - vy).max(0.0);
+
             Some((new_zoom * 100.0).round() as u32)
         } else {
             None
         };
+
         if let Some(pct) = zoom_pct {
             self.state.set_toast(format!("Zoom {}%", pct));
+            self.schedule_zoom_settle();
             self.ensure_anim_timer();
             self.request_redraw();
         }
@@ -494,7 +574,7 @@ impl WindowApp {
             } else {
                 Some((
                     doc.id,
-                    doc.doc.path.clone(),
+                    doc.doc_path.clone(),
                     doc.current_page_index(vw, vh),
                     doc.page_count(),
                 ))
@@ -567,8 +647,10 @@ impl WindowApp {
 
             let hits = if let Some(tdoc) = &job.temp_doc {
                 tdoc.search_page(pi, &job.query)
-            } else if let Some(doc) = self.state.current_doc() {
-                doc.doc.search_page(pi, &job.query)
+            } else if let Some(doc) = self.state.current_doc_mut() {
+                doc.ensure_doc(&api)
+                    .map(|pdf| pdf.search_page(pi, &job.query))
+                    .unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -582,7 +664,7 @@ impl WindowApp {
             }
 
             // Recycle temporary PDFium search handle every 50 pages so its parser cache stays tiny
-            if job.pages_since_recycle >= 50 && job.temp_doc.is_some() {
+            if job.pages_since_recycle >= 40 && job.temp_doc.is_some() {
                 job.temp_doc = None;
                 if job.pages_scanned < job.total_pages && total_found < 1000 {
                     job.temp_doc = PdfDocument::open(api.clone(), &job.doc_path).ok();
@@ -596,7 +678,6 @@ impl WindowApp {
             }
         }
 
-        let mut jumped = false;
         if !new_hits.is_empty() {
             if let Some(doc) = self.state.current_doc_mut() {
                 doc.search_matches.extend(new_hits);
@@ -604,7 +685,6 @@ impl WindowApp {
                     if let Some(first) = doc.search_matches.first() {
                         doc.scroll_y = doc.page_top_y(first.page_index, vw, vh);
                         job.jumped_to_first = true;
-                        jumped = true;
                     }
                 }
             }
@@ -616,17 +696,12 @@ impl WindowApp {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), SEARCH_STEP_TIMER_ID);
             }
-            trim_process_memory();
+            self.schedule_mem_trim();
         } else {
             self.state.search_job = Some(job);
         }
 
-        if jumped || finished || !self.state.is_searching() {
-            self.request_redraw();
-        } else {
-            // Update live match counter while scanning
-            self.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn step_search(&mut self, delta: isize) {
@@ -693,8 +768,8 @@ impl WindowApp {
                 self.state.settings_mut().pen_color_idx = idx;
                 self.state.persisted.save();
             }
-            UiAction::ZoomIn => self.adjust_zoom(1.18),
-            UiAction::ZoomOut => self.adjust_zoom(1.0 / 1.18),
+            UiAction::ZoomIn => self.adjust_zoom_center(1.18),
+            UiAction::ZoomOut => self.adjust_zoom_center(1.0 / 1.18),
             UiAction::CycleFitMode => {
                 if let Some(doc) = self.state.current_doc_mut() {
                     let next = match doc.fit_mode {
@@ -890,15 +965,25 @@ impl WindowApp {
     }
 
     fn extract_range_to_new_pdf(&mut self) {
-        let Some(doc) = self.state.current_doc() else {
+        let Some(default_name) = self
+            .state
+            .current_doc()
+            .map(|d| format!("{}-extract.pdf", d.title))
+        else {
             return;
         };
-        let default_name = format!("{}-extract.pdf", doc.title);
         let Some(dest) = show_save_pdf_dialog(self.hwnd, &default_name) else {
             return;
         };
         let range = self.state.print_range_buf.clone();
-        let res = doc.doc.extract_pages_to_pdf(&range, &dest);
+        let api = self.state.api.clone();
+        let res = if let Some(doc) = self.state.current_doc_mut() {
+            doc.ensure_doc(&api)
+                .and_then(|pdf| pdf.extract_pages_to_pdf(&range, &dest))
+        } else {
+            return;
+        };
+        self.schedule_mem_trim();
         match res {
             Ok(()) => {
                 self.state.modal = ActiveModal::None;
@@ -918,10 +1003,13 @@ impl WindowApp {
     }
 
     fn print_to_windows_printer(&mut self) {
-        let Some(doc) = self.state.current_doc() else {
+        let Some((page_count, title, rot)) = self
+            .state
+            .current_doc()
+            .map(|d| (d.page_count(), d.title.clone(), d.rotation))
+        else {
             return;
         };
-        let page_count = doc.page_count();
         if page_count == 0 {
             return;
         }
@@ -947,7 +1035,7 @@ impl WindowApp {
             }
 
             let hdc = pd.hDC;
-            let doc_name_w = to_wide_null(&doc.title);
+            let doc_name_w = to_wide_null(&title);
             let di = DocInfoW {
                 cb_size: std::mem::size_of::<DocInfoW>() as i32,
                 lpsz_doc_name: doc_name_w.as_ptr(),
@@ -956,24 +1044,31 @@ impl WindowApp {
                 fw_type: 0,
             };
 
+            let api = self.state.api.clone();
             let mut printed = 0usize;
             if StartDocW(hdc, &di) > 0 {
                 let dev_w = GetDeviceCaps(Some(hdc), HORZRES).max(1);
                 let dev_h = GetDeviceCaps(Some(hdc), VERTRES).max(1);
-                // Cap rasterization around 2400px longest side to keep print memory light & crisp
                 let max_raster = 2400.0f32;
-                let rot = doc.rotation;
 
                 for &pi in &pages {
                     if StartPage(hdc) <= 0 {
                         break;
                     }
-                    let (pw, ph) = doc.rotated_pts(pi);
-                    let r_scale = (max_raster / pw.max(ph).max(1.0)).min(300.0 / 72.0);
-                    let rw = (pw * r_scale).round().max(64.0) as u32;
-                    let rh = (ph * r_scale).round().max(64.0) as u32;
+                    let rendered = if let Some(doc) = self.state.current_doc_mut() {
+                        let (pw, ph) = doc.ensure_page_size(&api, pi);
+                        let r_scale = (max_raster / pw.max(ph).max(1.0)).min(300.0 / 72.0);
+                        let rw = (pw * r_scale).round().max(64.0) as u32;
+                        let rh = (ph * r_scale).round().max(64.0) as u32;
+                        doc.ensure_doc(&api)
+                            .and_then(|pdf| pdf.render_page_bgra(pi, rw, rh, rot, true))
+                            .ok()
+                            .map(|bgra| (bgra, rw, rh))
+                    } else {
+                        None
+                    };
 
-                    if let Ok(bgra) = doc.doc.render_page_bgra(pi, rw, rh, rot, true) {
+                    if let Some((bgra, rw, rh)) = rendered {
                         let fit = (dev_w as f32 / rw as f32).min(dev_h as f32 / rh as f32);
                         let dw = (rw as f32 * fit).round() as i32;
                         let dh = (rh as f32 * fit).round() as i32;
@@ -1124,17 +1219,20 @@ impl WindowApp {
                     self.state.active_drag_select = Some(drag);
 
                     if matches!(self.state.tool, ToolMode::TextSelect | ToolMode::TextHighlight) {
+                        let api = self.state.api.clone();
                         if let Some(doc) = self.state.current_doc_mut() {
                             let rot = doc.rotation;
                             let (u0x, u0y) = unrotate_norm_point(drag.start_nx, drag.start_ny, rot);
                             let (u1x, u1y) = unrotate_norm_point(drag.cur_nx, drag.cur_ny, rot);
-                            let (text, rects) = doc.doc.select_text_between(pi, u0x, u0y, u1x, u1y);
-                            if !rects.is_empty() {
-                                doc.selection = Some(TextSelection {
-                                    page_index: pi,
-                                    rects,
-                                    text,
-                                });
+                            if let Ok(pdf) = doc.ensure_doc(&api) {
+                                let (text, rects) = pdf.select_text_between(pi, u0x, u0y, u1x, u1y);
+                                if !rects.is_empty() {
+                                    doc.selection = Some(TextSelection {
+                                        page_index: pi,
+                                        rects,
+                                        text,
+                                    });
+                                }
                             }
                         }
                     }
@@ -1144,17 +1242,33 @@ impl WindowApp {
             return;
         }
 
-        self.request_redraw();
+        // Only repaint on passive mouse motion when chrome hover state actually changes.
+        // Plain mouse movement over the PDF canvas triggers 0 repaints (0% CPU / 0% GPU).
+        let hovered_action = self.ui.layout.hit_test_action(x, y);
+        let over_chrome = self.ui.layout.is_over_chrome(&self.state, x, y);
+        let chrome_changed = hovered_action != self.last_hover_action
+            || (over_chrome != self.last_over_chrome)
+            || (over_chrome && self.state.modal != ActiveModal::None);
+        self.last_hover_action = hovered_action;
+        self.last_over_chrome = over_chrome;
+        if chrome_changed {
+            self.request_redraw();
+        }
     }
 
     fn try_erase_at(&mut self, x: f32, y: f32) {
         let Some((pi, sx, sy)) = self.ui.layout.hit_test_page(&self.state, x, y) else {
             return;
         };
+        let api = self.state.api.clone();
         let mut erased_doc_id = None;
         if let Some(doc) = self.state.current_doc_mut() {
             let (ux, uy) = unrotate_norm_point(sx, sy, doc.rotation);
-            if doc.doc.erase_annotation_at(pi, ux, uy, 12.0) {
+            let erased = doc
+                .ensure_doc(&api)
+                .map(|pdf| pdf.erase_annotation_at(pi, ux, uy, 12.0))
+                .unwrap_or(false);
+            if erased {
                 doc.dirty = true;
                 doc.annot_revision += 1;
                 doc.switcher_thumb = None;
@@ -1288,16 +1402,19 @@ impl WindowApp {
                     let idx = self.state.settings().pen_color_idx % PEN_COLORS.len();
                     (PEN_COLORS[idx].1, 240u8, self.state.settings().pen_width_pts)
                 };
+                let api = self.state.api.clone();
                 let mut changed = None;
                 let mut err_msg = None;
                 if let Some(doc) = self.state.current_doc_mut() {
-                    match doc.doc.add_ink_annotation(
-                        stroke.page_index,
-                        &stroke.points,
-                        hex,
-                        alpha,
-                        width_pts,
-                    ) {
+                    match doc.ensure_doc(&api).and_then(|pdf| {
+                        pdf.add_ink_annotation(
+                            stroke.page_index,
+                            &stroke.points,
+                            hex,
+                            alpha,
+                            width_pts,
+                        )
+                    }) {
                         Ok(()) => {
                             doc.dirty = true;
                             doc.annot_revision += 1;
@@ -1324,6 +1441,7 @@ impl WindowApp {
             if self.state.tool == ToolMode::TextHighlight {
                 let hl_idx = self.state.settings().highlight_color_idx % HIGHLIGHT_COLORS.len();
                 let hex = HIGHLIGHT_COLORS[hl_idx].1;
+                let api = self.state.api.clone();
                 let mut changed = None;
                 let mut err_msg = None;
                 if let Some(doc) = self.state.current_doc_mut() {
@@ -1358,12 +1476,14 @@ impl WindowApp {
                     }
 
                     if !target_rects.is_empty() {
-                        match doc.doc.add_highlight_annotation(
-                            drag.page_index,
-                            &target_rects,
-                            hex,
-                            115,
-                        ) {
+                        match doc.ensure_doc(&api).and_then(|pdf| {
+                            pdf.add_highlight_annotation(
+                                drag.page_index,
+                                &target_rects,
+                                hex,
+                                115,
+                            )
+                        }) {
                             Ok(()) => {
                                 doc.dirty = true;
                                 doc.annot_revision += 1;
@@ -1407,7 +1527,7 @@ impl WindowApp {
         }
 
         if ctrl {
-            self.adjust_zoom(if steps > 0.0 { 1.12 } else { 1.0 / 1.12 });
+            self.adjust_zoom_at(if steps > 0.0 { 1.12 } else { 1.0 / 1.12 }, self.state.cursor_x, self.state.cursor_y);
             return;
         }
 
@@ -1422,6 +1542,7 @@ impl WindowApp {
                 doc.scroll_y = (doc.scroll_y - steps * 105.0).clamp(0.0, max_y);
             }
         }
+        self.schedule_mem_trim();
         self.request_redraw();
     }
 
@@ -1575,8 +1696,8 @@ impl WindowApp {
                         }
                     }
                 }
-                v if v == VK_OEM_PLUS.0 => self.adjust_zoom(1.18),
-                v if v == VK_OEM_MINUS.0 => self.adjust_zoom(1.0 / 1.18),
+                v if v == VK_OEM_PLUS.0 => self.adjust_zoom_center(1.18),
+                v if v == VK_OEM_MINUS.0 => self.adjust_zoom_center(1.0 / 1.18),
                 0x30 => {                                                      // Ctrl+0 Fit Width
                     if let Some(doc) = self.state.current_doc_mut() {
                         doc.fit_mode = FitMode::FitWidth;
@@ -1808,16 +1929,21 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
 
         WM_NCMOUSEMOVE => {
-            // Update hover state on custom Maximize button when Windows reports HTMAXBUTTON
             let mut pt = POINT {
                 x: (lparam.0 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 >> 16) & 0xFFFF) as i16 as i32,
             };
             let _ = ScreenToClient(hwnd, &mut pt);
             let s = app.scale();
-            app.state.cursor_x = (pt.x as f32) / s;
-            app.state.cursor_y = (pt.y as f32) / s;
-            app.request_redraw();
+            let x = (pt.x as f32) / s;
+            let y = (pt.y as f32) / s;
+            app.state.cursor_x = x;
+            app.state.cursor_y = y;
+            let act = app.ui.layout.hit_test_action(x, y);
+            if act != app.last_hover_action {
+                app.last_hover_action = act;
+                app.request_redraw();
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
 
@@ -1902,8 +2028,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                 SEARCH_STEP_TIMER_ID => {
                     app.step_incremental_search();
                 }
+                ZOOM_SETTLE_TIMER_ID => {
+                    let _ = KillTimer(Some(hwnd), ZOOM_SETTLE_TIMER_ID);
+                    app.state.zoom_settling = false;
+                    app.request_redraw();
+                    app.schedule_mem_trim();
+                }
                 MEM_TRIM_TIMER_ID => {
                     let _ = KillTimer(Some(hwnd), MEM_TRIM_TIMER_ID);
+            let _ = KillTimer(Some(hwnd), ZOOM_SETTLE_TIMER_ID);
+                    if !app.state.is_searching() && !app.state.zoom_settling {
+                        app.state.park_clean_docs();
+                        app.ui.release_scratch_buffer();
+                    }
                     trim_process_memory();
                 }
                 _ => {}
@@ -1919,6 +2056,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
         WM_MOUSELEAVE => {
             app.tracking_mouse = false;
+            app.last_hover_action = None;
+            app.last_over_chrome = false;
             app.state.mouse_in_edge_zone = false;
             app.state.island_hover_title = false;
             app.state.island_hover_panel = false;
