@@ -84,7 +84,6 @@ pub enum ActiveModal {
     None,
     Settings,
     PrintExtract,
-    PageJump,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1088,7 +1087,12 @@ pub struct AppState {
     pub zoom_settling: bool,
 
     // Floating collapsible sidebar & auto-hide animations
+    /// True when the user explicitly pinned/expanded the sidebar (stays open when cursor leaves).
     pub sidebar_expanded: bool,
+    /// True while hovering over a collapsed sidebar pill / expanded hover toolbar (auto-hides on leave).
+    pub sidebar_hover_expanded: bool,
+    /// Suppresses immediate hover re-expand right after clicking Collapse until cursor leaves the pill.
+    pub sidebar_hover_suppress_until_leave: bool,
     pub sidebar_anim: f32,
     pub sidebar_pill_alpha: f32,
     pub sidebar_reveal_until: Option<Instant>,
@@ -1113,9 +1117,11 @@ pub struct AppState {
     pub search_focused: bool,
     pub search_job: Option<IncrementalSearch>,
 
-    // Modals
+    // Inline sidebar page-jump input & modals
     pub modal: ActiveModal,
     pub page_jump_buf: String,
+    pub page_jump_focused: bool,
+    pub page_jump_replace_on_type: bool,
     pub print_range_buf: String,
 
     // Pointer / Interaction state
@@ -1156,6 +1162,8 @@ impl AppState {
             zoom_settling: false,
 
             sidebar_expanded: !auto_hide,
+            sidebar_hover_expanded: false,
+            sidebar_hover_suppress_until_leave: false,
             sidebar_anim: if auto_hide { 0.0 } else { 1.0 },
             sidebar_pill_alpha: 1.0,
             sidebar_reveal_until: Some(Instant::now() + Duration::from_secs(2)),
@@ -1179,6 +1187,8 @@ impl AppState {
 
             modal: ActiveModal::None,
             page_jump_buf: String::new(),
+            page_jump_focused: false,
+            page_jump_replace_on_type: false,
             print_range_buf: String::new(),
 
             cursor_x: 0.0,
@@ -1336,6 +1346,8 @@ impl AppState {
         self.active_drag_select = None;
         self.active_stroke = None;
         self.zoom_settling = false;
+        self.page_jump_focused = false;
+        self.page_jump_replace_on_type = false;
         self.last_observed_page = self
             .current_doc()
             .map(|d| d.current_page_index(viewport_w, viewport_h))
@@ -1365,6 +1377,8 @@ impl AppState {
             self.thumbs_open = false;
             self.search_open = false;
             self.search_focused = false;
+            self.page_jump_focused = false;
+            self.page_jump_replace_on_type = false;
             self.zoom_settling = false;
         } else {
             if self.active_doc >= self.docs.len() {
@@ -1405,8 +1419,9 @@ impl AppState {
         let alpha = 1.0 - (-speed * dt).exp();
         let mut animating = false;
 
-        // 1. Sidebar expand/collapse animation
-        let sb_target = if self.sidebar_expanded { 1.0 } else { 0.0 };
+        // 1. Sidebar expand/collapse animation (pinned, hover-expanded, or typing inline page number)
+        let sb_open = self.sidebar_expanded || self.sidebar_hover_expanded || self.page_jump_focused;
+        let sb_target = if sb_open { 1.0 } else { 0.0 };
         if (self.sidebar_anim - sb_target).abs() > 0.004 {
             self.sidebar_anim += (sb_target - self.sidebar_anim) * alpha;
             animating = true;
@@ -1418,7 +1433,7 @@ impl AppState {
         let now = Instant::now();
         let reveal_active = self.sidebar_reveal_until.map(|t| now < t).unwrap_or(false);
         let pill_target = if !self.persisted.settings.sidebar_auto_hide
-            || self.sidebar_expanded
+            || sb_open
             || self.mouse_in_edge_zone
             || reveal_active
         {
@@ -1432,7 +1447,7 @@ impl AppState {
         } else {
             self.sidebar_pill_alpha = pill_target;
         }
-        if reveal_active && !self.sidebar_expanded && !self.mouse_in_edge_zone {
+        if reveal_active && !sb_open && !self.mouse_in_edge_zone {
             animating = true;
         }
 

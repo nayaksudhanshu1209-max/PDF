@@ -44,8 +44,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT,
-    VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    VK_ADD, VK_BACK, VK_CONTROL, VK_DOWN, VK_END, VK_ESCAPE, VK_F11, VK_HOME, VK_LEFT, VK_NEXT,
+    VK_NUMPAD0, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PLUS, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_SPACE, VK_SUBTRACT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -734,9 +735,19 @@ impl WindowApp {
                 self.save_active_doc();
             }
             UiAction::ToggleSidebar => {
-                self.state.sidebar_expanded = !self.state.sidebar_expanded;
-                if !self.state.sidebar_expanded {
+                if self.state.sidebar_expanded {
+                    // Collapse pinned sidebar and switch back to hover-to-expand mode
+                    self.state.sidebar_expanded = false;
+                    self.state.sidebar_hover_expanded = false;
+                    self.state.sidebar_hover_suppress_until_leave = true;
+                    self.state.page_jump_focused = false;
+                    self.state.page_jump_replace_on_type = false;
                     self.state.pulse_sidebar_pill();
+                } else {
+                    // Pin sidebar permanently expanded until user clicks Collapse
+                    self.state.sidebar_expanded = true;
+                    self.state.sidebar_hover_expanded = false;
+                    self.state.sidebar_hover_suppress_until_leave = false;
                 }
                 self.ensure_anim_timer();
             }
@@ -792,7 +803,13 @@ impl WindowApp {
                 if let Some(doc) = self.state.current_doc() {
                     let cur = doc.current_page_index(vw, vh) + 1;
                     self.state.page_jump_buf = cur.to_string();
-                    self.state.modal = ActiveModal::PageJump;
+                    self.state.page_jump_focused = true;
+                    self.state.page_jump_replace_on_type = true;
+                    self.state.search_focused = false;
+                    if !self.state.sidebar_expanded && self.state.sidebar_anim < 0.06 {
+                        self.state.sidebar_anim = 0.06;
+                    }
+                    self.ensure_anim_timer();
                 }
             }
             UiAction::ToggleViewMode => {
@@ -954,14 +971,6 @@ impl WindowApp {
             }
             UiAction::PrintToPhysicalPrinter => {
                 self.print_to_windows_printer();
-            }
-            UiAction::ConfirmPageJump => {
-                if let Ok(num) = self.state.page_jump_buf.trim().parse::<usize>() {
-                    if num >= 1 {
-                        self.jump_to_page(num - 1);
-                    }
-                }
-                self.state.modal = ActiveModal::None;
             }
         }
         self.request_redraw();
@@ -1153,6 +1162,62 @@ impl WindowApp {
         }
     }
 
+    /// Expands a collapsed sidebar automatically when hovering over its toggle pill,
+    /// keeps it open while interacting with any sidebar button or color swatch, and hides
+    /// it again once the cursor moves away (unless pinned via `sidebar_expanded`).
+    fn update_sidebar_hover(&mut self, x: f32, y: f32) {
+        if self.state.sidebar_expanded || self.state.modal != ActiveModal::None {
+            if self.state.sidebar_hover_expanded {
+                self.state.sidebar_hover_expanded = false;
+                self.ensure_anim_timer();
+            }
+            self.state.sidebar_hover_suppress_until_leave = false;
+            return;
+        }
+
+        let side = self.state.settings().sidebar_side;
+        let win_w = self.dip_w().max(1.0);
+        let win_h = self.dip_h().max(1.0);
+        let top_offset = if self.state.fullscreen { 0.0 } else { TITLEBAR_H };
+        let pill_r = ui::sidebar_pill_rect(side, win_w, top_offset);
+
+        if self.state.sidebar_hover_suppress_until_leave {
+            if !rect_contains(pill_r, x, y) {
+                self.state.sidebar_hover_suppress_until_leave = false;
+            } else {
+                return;
+            }
+        }
+
+        if !self.state.sidebar_hover_expanded {
+            if rect_contains(pill_r, x, y) {
+                self.state.sidebar_hover_expanded = true;
+                if self.state.sidebar_anim < 0.06 {
+                    self.state.sidebar_anim = 0.06;
+                }
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+        } else {
+            let inside = rect_contains(pill_r, x, y)
+                || ui::sidebar_hover_zone_contains(
+                    side,
+                    win_w,
+                    win_h,
+                    top_offset,
+                    !self.state.docs.is_empty(),
+                    self.ui.layout.swatch_pill_rect,
+                    x,
+                    y,
+                );
+            if !inside {
+                self.state.sidebar_hover_expanded = false;
+                self.ensure_anim_timer();
+                self.request_redraw();
+            }
+        }
+    }
+
     fn handle_mouse_move(&mut self, x: f32, y: f32) {
         self.state.cursor_x = x;
         self.state.cursor_y = y;
@@ -1183,7 +1248,8 @@ impl WindowApp {
             self.ensure_anim_timer();
         }
 
-        // Dynamic Island hover tracking (strictly inactive when 0 or 1 PDF open)
+        // Hover-to-expand collapsed sidebar + Dynamic Island hover tracking
+        self.update_sidebar_hover(x, y);
         self.update_island_hover(x, y);
 
         // Active hand pan (Space+Drag or Middle-Drag)
@@ -1324,8 +1390,19 @@ impl WindowApp {
 
         // 2. Check UI chrome buttons (sidebar, thumbnails, Dynamic Island, titlebar, search)
         if let Some(act) = self.ui.layout.hit_test_action(x, y) {
+            if act != UiAction::OpenPageJump && self.state.page_jump_focused {
+                self.state.page_jump_focused = false;
+                self.state.page_jump_replace_on_type = false;
+                self.ensure_anim_timer();
+            }
             self.execute_action(act);
             return;
+        }
+        if self.state.page_jump_focused {
+            self.state.page_jump_focused = false;
+            self.state.page_jump_replace_on_type = false;
+            self.ensure_anim_timer();
+            self.request_redraw();
         }
         if self.ui.layout.is_over_chrome(&self.state, x, y) {
             return;
@@ -1572,10 +1649,14 @@ impl WindowApp {
             self.state.space_held = true;
         }
 
-        // Escape cancels modal, search, fullscreen, or tool
+        // Escape cancels modal, inline page jump, search, Dynamic Island, fullscreen, or active tool
         if vk == VK_ESCAPE.0 {
             if self.state.modal != ActiveModal::None {
                 self.state.modal = ActiveModal::None;
+            } else if self.state.page_jump_focused {
+                self.state.page_jump_focused = false;
+                self.state.page_jump_replace_on_type = false;
+                self.ensure_anim_timer();
             } else if self.state.search_open {
                 self.execute_action(UiAction::CloseSearch);
             } else if self.state.island_ctrl_held {
@@ -1611,7 +1692,6 @@ impl WindowApp {
             self.cancel_search();
             self.state.switch_to_doc(next, vw, vh);
             self.state.island_selected = next;
-            // Make Dynamic Island visible immediately on the first Ctrl+Tab frame
             if self.state.island_anim < 0.40 {
                 self.state.island_anim = 0.40;
             }
@@ -1620,17 +1700,8 @@ impl WindowApp {
             return;
         }
 
-        // Modal text input controls (Backspace / Enter)
+        // Modal text input controls (Backspace / Enter / Ctrl+, toggle)
         match self.state.modal {
-            ActiveModal::PageJump => {
-                if vk == VK_BACK.0 {
-                    self.state.page_jump_buf.pop();
-                    self.request_redraw();
-                } else if vk == VK_RETURN.0 {
-                    self.execute_action(UiAction::ConfirmPageJump);
-                }
-                return;
-            }
             ActiveModal::PrintExtract => {
                 if vk == VK_BACK.0 {
                     self.state.print_range_buf.pop();
@@ -1640,8 +1711,41 @@ impl WindowApp {
                 }
                 return;
             }
-            ActiveModal::Settings => return,
+            ActiveModal::Settings => {
+                if ctrl && vk == VK_OEM_COMMA.0 {
+                    self.state.modal = ActiveModal::None;
+                    self.request_redraw();
+                }
+                return;
+            }
             ActiveModal::None => {}
+        }
+
+        // Inline sidebar page-jump textbox editing (no popup window)
+        if self.state.page_jump_focused {
+            if vk == VK_BACK.0 {
+                if self.state.page_jump_replace_on_type || ctrl {
+                    self.state.page_jump_buf.clear();
+                    self.state.page_jump_replace_on_type = false;
+                } else {
+                    self.state.page_jump_buf.pop();
+                }
+                self.request_redraw();
+                return;
+            } else if vk == VK_RETURN.0 {
+                if let Ok(num) = self.state.page_jump_buf.trim().parse::<usize>() {
+                    if num >= 1 {
+                        self.jump_to_page(num - 1);
+                    }
+                }
+                self.state.page_jump_focused = false;
+                self.state.page_jump_replace_on_type = false;
+                self.ensure_anim_timer();
+                self.request_redraw();
+                return;
+            } else if !ctrl && vk != VK_F11.0 {
+                return;
+            }
         }
 
         // Search input editing
@@ -1698,24 +1802,27 @@ impl WindowApp {
         }
         if ctrl {
             match vk {
-                0x4F => self.open_file_dialog(),                               // Ctrl+O
+                0x42 => self.execute_action(UiAction::ToggleSidebar),          // Ctrl+B Toggle Sidebar
+                0x4F => self.open_file_dialog(),                               // Ctrl+O Open PDF
                 0x53 => {
-                    self.save_active_doc();                                    // Ctrl+S
+                    self.save_active_doc();                                    // Ctrl+S Save Annotations
                 }
                 0x46 => {
-                    self.state.search_open = true;                             // Ctrl+F
+                    self.state.page_jump_focused = false;
+                    self.state.page_jump_replace_on_type = false;
+                    self.state.search_open = true;                             // Ctrl+F Search Text
                     self.state.search_focused = true;
                     self.request_redraw();
                 }
-                0x47 => self.execute_action(UiAction::OpenPageJump),           // Ctrl+G
-                0x50 => self.execute_action(UiAction::OpenPrintModal),         // Ctrl+P
-                0x57 => {                                                      // Ctrl+W
+                0x47 => self.execute_action(UiAction::OpenPageJump),           // Ctrl+G Inline Go to Page
+                0x50 => self.execute_action(UiAction::OpenPrintModal),         // Ctrl+P Print / Extract
+                0x57 => {                                                      // Ctrl+W Close PDF
                     if !self.state.docs.is_empty() {
                         let idx = self.state.active_doc;
                         self.execute_action(UiAction::CloseDoc(idx));
                     }
                 }
-                0x43 => {                                                      // Ctrl+C
+                0x43 => {                                                      // Ctrl+C Copy Text
                     if let Some(doc) = self.state.current_doc() {
                         if let Some(sel) = &doc.selection {
                             if !sel.text.is_empty() {
@@ -1727,9 +1834,9 @@ impl WindowApp {
                         }
                     }
                 }
-                v if v == VK_OEM_PLUS.0 => self.adjust_zoom_center(1.18),
-                v if v == VK_OEM_MINUS.0 => self.adjust_zoom_center(1.0 / 1.18),
-                0x30 => {                                                      // Ctrl+0 Fit Width
+                v if v == VK_OEM_PLUS.0 || v == VK_ADD.0 => self.adjust_zoom_center(1.18),
+                v if v == VK_OEM_MINUS.0 || v == VK_SUBTRACT.0 => self.adjust_zoom_center(1.0 / 1.18),
+                v if v == 0x30 || v == VK_NUMPAD0.0 => {                       // Ctrl+0 / Numpad 0 Fit Width
                     let vw = self.dip_w();
                     let vh = self.viewport_h();
                     if let Some(doc) = self.state.current_doc_mut() {
@@ -1740,13 +1847,14 @@ impl WindowApp {
                     self.schedule_mem_trim();
                     self.request_redraw();
                 }
+                v if v == VK_OEM_COMMA.0 => self.execute_action(UiAction::OpenSettings), // Ctrl+, Settings
                 _ => {}
             }
             return;
         }
 
-        // Navigation shortcuts when not typing in search
-        if !self.state.search_focused && !self.state.docs.is_empty() {
+        // Single-key tool, view, and navigation shortcuts (when not typing in search or inline page box)
+        if !self.state.search_focused && !self.state.page_jump_focused && !self.state.docs.is_empty() {
             let vw = self.dip_w();
             let vh = self.viewport_h();
             let cur = self
@@ -1767,7 +1875,20 @@ impl WindowApp {
                 v if v == VK_END.0 => self.jump_to_page(total.saturating_sub(1)),
                 v if v == VK_DOWN.0 => self.handle_mouse_wheel(-120, false, false),
                 v if v == VK_UP.0 => self.handle_mouse_wheel(120, false, false),
-                0x52 => self.execute_action(UiAction::RotatePage), // R
+                0x54 => self.execute_action(UiAction::ToggleThumbs),                     // T: Thumbnails
+                0x56 => self.execute_action(UiAction::SetTool(ToolMode::TextSelect)),    // V: Text Select
+                0x48 => {                                                                // H / Shift+H: Highlighters
+                    if shift {
+                        self.execute_action(UiAction::SetTool(ToolMode::FreehandHighlight));
+                    } else {
+                        self.execute_action(UiAction::SetTool(ToolMode::TextHighlight));
+                    }
+                }
+                0x50 => self.execute_action(UiAction::SetTool(ToolMode::Pen)),           // P: Pen Draw
+                0x45 => self.execute_action(UiAction::SetTool(ToolMode::Eraser)),        // E: Eraser
+                0x46 => self.execute_action(UiAction::CycleFitMode),                     // F: Cycle Fit Mode
+                0x44 => self.execute_action(UiAction::ToggleViewMode),                   // D: 1/2-Page View
+                0x52 => self.execute_action(UiAction::RotatePage),                       // R: Rotate 90°
                 _ => {}
             }
         }
@@ -1797,18 +1918,24 @@ impl WindowApp {
             return;
         }
         match self.state.modal {
-            ActiveModal::PageJump => {
-                if ch.is_ascii_digit() && self.state.page_jump_buf.len() < 7 {
-                    self.state.page_jump_buf.push(ch);
-                    self.request_redraw();
-                }
-            }
             ActiveModal::PrintExtract => {
                 if (ch.is_ascii_digit() || matches!(ch, '-' | ',' | ' '))
                     && self.state.print_range_buf.len() < 48
                 {
                     self.state.print_range_buf.push(ch);
                     self.request_redraw();
+                }
+            }
+            ActiveModal::None if self.state.page_jump_focused => {
+                if ch.is_ascii_digit() {
+                    if self.state.page_jump_replace_on_type {
+                        self.state.page_jump_buf.clear();
+                        self.state.page_jump_replace_on_type = false;
+                    }
+                    if self.state.page_jump_buf.len() < 7 {
+                        self.state.page_jump_buf.push(ch);
+                        self.request_redraw();
+                    }
                 }
             }
             ActiveModal::None if self.state.search_open && self.state.search_focused => {
@@ -1911,7 +2038,7 @@ impl WindowApp {
         let cursor_id = if self.state.is_panning || self.state.space_held {
             IDC_HAND
         } else if let Some(act) = self.ui.layout.hit_test_action(self.state.cursor_x, self.state.cursor_y) {
-            if act == UiAction::FocusSearch {
+            if act == UiAction::FocusSearch || act == UiAction::OpenPageJump {
                 IDC_IBEAM
             } else {
                 IDC_HAND
@@ -1987,6 +2114,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             let y = (pt.y as f32) / s;
             app.state.cursor_x = x;
             app.state.cursor_y = y;
+            app.update_sidebar_hover(x, y);
             app.update_island_hover(x, y);
             let act = app.ui.layout.hit_test_action(x, y);
             if act != app.last_hover_action {
@@ -2122,6 +2250,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             app.last_hover_action = None;
             app.last_over_chrome = false;
             app.state.mouse_in_edge_zone = false;
+            app.state.sidebar_hover_expanded = false;
+            app.state.sidebar_hover_suppress_until_leave = false;
 
             let mut pt = POINT::default();
             let still_on_island = GetCursorPos(&mut pt).is_ok()

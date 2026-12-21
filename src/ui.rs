@@ -98,8 +98,6 @@ pub enum UiAction {
     ExtractRangeToPdf,
     PrintToPhysicalPrinter,
 
-    // Page jump submit
-    ConfirmPageJump,
 }
 
 #[derive(Debug, Clone)]
@@ -118,6 +116,7 @@ pub struct FrameLayout {
     pub island_panel_rect: D2D_RECT_F,
     pub thumb_drawer_rect: D2D_RECT_F,
     pub sidebar_rect: D2D_RECT_F,
+    pub swatch_pill_rect: D2D_RECT_F,
     pub search_bar_rect: D2D_RECT_F,
     pub modal_rect: D2D_RECT_F,
     pub visible_pages: Vec<PagePlacement>,
@@ -154,7 +153,7 @@ impl FrameLayout {
         if state.search_open && rect_contains(self.search_bar_rect, x, y) {
             return true;
         }
-        if rect_contains(self.sidebar_rect, x, y) {
+        if rect_contains(self.sidebar_rect, x, y) || rect_contains(self.swatch_pill_rect, x, y) {
             return true;
         }
         self.hit_test_action(x, y).is_some()
@@ -237,6 +236,92 @@ pub fn dynamic_island_target_rect(doc_count: usize, win_w: f32, top_offset: f32)
     dynamic_island_metrics(doc_count, win_w, top_offset).0
 }
 
+/// Returns the collapsed sidebar pill rect for consistent hover hit-testing and drawing.
+pub fn sidebar_pill_rect(side: SidebarSide, win_w: f32, top_offset: f32) -> D2D_RECT_F {
+    let margin = 14.0;
+    let pill_size = 38.0;
+    let top_y = top_offset + 14.0;
+    let px = match side {
+        SidebarSide::Left => margin,
+        SidebarSide::Right => win_w - margin - pill_size,
+    };
+    mk_rect(px, top_y, px + pill_size, top_y + pill_size)
+}
+
+/// Computes `(btn_h, gap, jp_h, sep_h, full_h)` for the expanded floating sidebar.
+fn sidebar_layout_metrics(win_h: f32, top_offset: f32, has_doc: bool) -> (f32, f32, f32, f32, f32) {
+    let avail_h = (win_h - top_offset - 28.0).max(160.0);
+    let pad_y = 6.0;
+    if has_doc {
+        let g = if avail_h < 570.0 { 1.0 } else { 2.0 };
+        let jp = if avail_h < 570.0 { 28.0 } else { 32.0 };
+        let sp = if avail_h < 570.0 { 4.0 } else { 6.0 };
+        let fixed = pad_y * 2.0 + 18.0 * g + jp + 3.0 * sp;
+        let bh = ((avail_h - fixed) / 18.0).clamp(18.0, 27.0);
+        let total = (fixed + 18.0 * bh).min(avail_h);
+        (bh, g, jp, sp, total)
+    } else {
+        let bh = 30.0;
+        let g = 3.0;
+        let sp = 7.0;
+        let total = pad_y * 2.0 + 3.0 * bh + 2.0 * g + sp;
+        (bh, g, 0.0, sp, total)
+    }
+}
+
+/// Returns the full target bounding rect of the expanded floating sidebar.
+pub fn sidebar_expanded_rect(
+    side: SidebarSide,
+    win_w: f32,
+    win_h: f32,
+    top_offset: f32,
+    has_doc: bool,
+) -> D2D_RECT_F {
+    let margin = 14.0;
+    let base_x = match side {
+        SidebarSide::Left => margin,
+        SidebarSide::Right => win_w - margin - SIDEBAR_W,
+    };
+    let top_y = top_offset + 14.0;
+    let (_, _, _, _, full_h) = sidebar_layout_metrics(win_h, top_offset, has_doc);
+    mk_rect(base_x, top_y, base_x + SIDEBAR_W, top_y + full_h)
+}
+
+/// Returns true if `(x, y)` lies inside the hover-expanded sidebar or its color-swatch bridge.
+#[allow(clippy::too_many_arguments)]
+pub fn sidebar_hover_zone_contains(
+    side: SidebarSide,
+    win_w: f32,
+    win_h: f32,
+    top_offset: f32,
+    has_doc: bool,
+    swatch_rect: D2D_RECT_F,
+    x: f32,
+    y: f32,
+) -> bool {
+    let sb = sidebar_expanded_rect(side, win_w, win_h, top_offset, has_doc);
+    let pad = 4.0;
+    if rect_contains(
+        mk_rect(sb.left - pad, sb.top - pad, sb.right + pad, sb.bottom + pad),
+        x,
+        y,
+    ) {
+        return true;
+    }
+    if swatch_rect.right > swatch_rect.left && swatch_rect.bottom > swatch_rect.top {
+        let bridge = mk_rect(
+            sb.left.min(swatch_rect.left) - 4.0,
+            swatch_rect.top - 6.0,
+            sb.right.max(swatch_rect.right) + 4.0,
+            swatch_rect.bottom + 6.0,
+        );
+        if rect_contains(bridge, x, y) {
+            return true;
+        }
+    }
+    false
+}
+
 pub struct UiRenderer {
     d2d_factory: ID2D1Factory,
     rt: Option<ID2D1HwndRenderTarget>,
@@ -250,7 +335,6 @@ pub struct UiRenderer {
     fmt_small_center: IDWriteTextFormat,
     fmt_small_right: IDWriteTextFormat,
     fmt_heading: IDWriteTextFormat,
-    fmt_mono: IDWriteTextFormat,
 
     scratch_bgra: Vec<u8>,
     pub layout: FrameLayout,
@@ -359,13 +443,6 @@ impl UiRenderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
             )?;
-            let fmt_mono = make_fmt(
-                w!("Consolas"),
-                11.5,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?;
 
             Ok(Self {
                 d2d_factory,
@@ -379,7 +456,6 @@ impl UiRenderer {
                 fmt_small_center,
                 fmt_small_right,
                 fmt_heading,
-                fmt_mono,
                 scratch_bgra: Vec::new(),
                 layout: FrameLayout::default(),
             })
@@ -506,6 +582,7 @@ impl UiRenderer {
         self.layout.island_panel_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
         self.layout.thumb_drawer_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
         self.layout.sidebar_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
+        self.layout.swatch_pill_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
         self.layout.search_bar_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
         self.layout.modal_rect = mk_rect(0.0, 0.0, 0.0, 0.0);
 
@@ -1301,18 +1378,14 @@ impl UiRenderer {
         let top_y = top_offset + 14.0;
         let has_doc = !state.docs.is_empty();
 
-        // Collapsed state: shrinks cleanly into a single toggle pill that fades in on 25% edge hover or page change
+        // Collapsed state: shrinks cleanly into a single toggle pill that fades in on 25% edge hover or page change.
+        // Hovering the pill expands the sidebar automatically; clicking pins it expanded.
         let alpha_vis = state.sidebar_pill_alpha.clamp(0.0, 1.0);
         if state.sidebar_anim < 0.05 {
             if alpha_vis < 0.02 {
                 return;
             }
-            let pill_size = 38.0;
-            let px = match side {
-                SidebarSide::Left => margin,
-                SidebarSide::Right => win_w - margin - pill_size,
-            };
-            let pill_rect = mk_rect(px, top_y, px + pill_size, top_y + pill_size);
+            let pill_rect = sidebar_pill_rect(side, win_w, top_offset);
             self.layout.sidebar_rect = pill_rect;
 
             let hovered = rect_contains(pill_rect, state.cursor_x, state.cursor_y);
@@ -1334,14 +1407,13 @@ impl UiRenderer {
             brush.SetColor(&palette.border.with_alpha(alpha_vis).to_d2d());
             rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
 
-            // Hamburger / expand bars
-            let cx = px + pill_size * 0.5;
-            let cy = top_y + pill_size * 0.5;
+            let cx = (pill_rect.left + pill_rect.right) * 0.5;
+            let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
             brush.SetColor(&palette.text_primary.with_alpha(alpha_vis).to_d2d());
             for dy in [-5.0f32, 0.0, 5.0] {
                 rt.DrawLine(
-                    Vector2::new(cx - 7.0, cy + dy ),
-                    Vector2::new(cx + 7.0, cy + dy ),
+                    Vector2::new(cx - 7.0, cy + dy),
+                    Vector2::new(cx + 7.0, cy + dy),
                     brush,
                     1.6,
                     Some(&self.round_stroke),
@@ -1349,7 +1421,7 @@ impl UiRenderer {
             }
 
             if hovered {
-                self.layout.hovered_tooltip = Some((pill_rect, "Expand Sidebar"));
+                self.layout.hovered_tooltip = Some((pill_rect, "Expand Sidebar (Ctrl+B)"));
             }
             self.layout.hit_regions.push(HitRegion {
                 rect: pill_rect,
@@ -1358,33 +1430,14 @@ impl UiRenderer {
             return;
         }
 
-        // Expanded floating toolbar — dynamically sized so ALL icons (including Fullscreen & Settings)
-        // always fit visibly inside the rounded panel with zero overflow or ghost hitboxes.
-        let avail_h = (win_h - top_offset - 28.0).max(160.0);
+        // Expanded floating toolbar — dynamically sized so ALL icons always fit inside bounds
         let pad_y = 6.0;
-        let (btn_h, gap, jp_h, sep_h, full_h) = if has_doc {
-            // 18 icon buttons + 1 page jumper pill + 3 separators
-            let g = if avail_h < 570.0 { 1.0 } else { 2.0 };
-            let jp = if avail_h < 570.0 { 26.0 } else { 30.0 };
-            let sp = if avail_h < 570.0 { 4.0 } else { 6.0 };
-            let fixed = pad_y * 2.0 + 18.0 * g + jp + 3.0 * sp;
-            let bh = ((avail_h - fixed) / 18.0).clamp(18.0, 27.0);
-            let total = (fixed + 18.0 * bh).min(avail_h);
-            (bh, g, jp, sp, total)
-        } else {
-            // 3 icon buttons (Collapse, Open, Settings) + 1 separator
-            let bh = 30.0;
-            let g = 3.0;
-            let sp = 7.0;
-            let total = pad_y * 2.0 + 3.0 * bh + 2.0 * g + sp;
-            (bh, g, 0.0, sp, total)
-        };
+        let (btn_h, gap, jp_h, sep_h, full_h) = sidebar_layout_metrics(win_h, top_offset, has_doc);
 
         let anim_h = 38.0 + (full_h - 38.0) * state.sidebar_anim;
         let sb_rect = mk_rect(base_x, top_y, base_x + SIDEBAR_W, top_y + anim_h);
         self.layout.sidebar_rect = sb_rect;
 
-        // Subtle elevation shadow
         let shadow_rr = D2D1_ROUNDED_RECT {
             rect: mk_rect(sb_rect.left, sb_rect.top + 3.0, sb_rect.right, sb_rect.bottom + 5.0),
             radiusX: 13.0,
@@ -1417,7 +1470,6 @@ impl UiRenderer {
                        action: UiAction,
                        tip: &'static str| {
             let r = mk_rect(base_x + pad_x, *y_pos, base_x + pad_x + bw, *y_pos + btn_h);
-            // Never register or hover buttons clipped outside the visible sidebar bounds
             if r.bottom <= sb_rect.bottom + 1.0 {
                 let hovered = rect_contains(r, state.cursor_x, state.cursor_y);
                 if active || hovered {
@@ -1481,19 +1533,34 @@ impl UiRenderer {
             *y_pos += sep_h;
         };
 
-        // Top Collapse button
+        // Top Pin / Collapse button
+        let (toggle_icon, toggle_tip) = if state.sidebar_expanded {
+            (
+                if side == SidebarSide::Left {
+                    SidebarIcon::CollapseLeft
+                } else {
+                    SidebarIcon::CollapseRight
+                },
+                "Collapse Sidebar (Ctrl+B)",
+            )
+        } else {
+            (
+                if side == SidebarSide::Left {
+                    SidebarIcon::ExpandRight
+                } else {
+                    SidebarIcon::ExpandLeft
+                },
+                "Keep Sidebar Expanded (Ctrl+B)",
+            )
+        };
         add_btn(
             self,
             &mut y,
-            if side == SidebarSide::Left {
-                SidebarIcon::CollapseLeft
-            } else {
-                SidebarIcon::CollapseRight
-            },
+            toggle_icon,
             false,
             false,
             UiAction::ToggleSidebar,
-            "Collapse Sidebar",
+            toggle_tip,
         );
 
         // Open PDF button
@@ -1524,7 +1591,7 @@ impl UiRenderer {
                 state.thumbs_open,
                 false,
                 UiAction::ToggleThumbs,
-                "Pages & Thumbnails",
+                "Pages & Thumbnails (T)",
             );
 
             draw_sep(&mut y);
@@ -1537,7 +1604,7 @@ impl UiRenderer {
                 state.tool == ToolMode::TextSelect,
                 false,
                 UiAction::SetTool(ToolMode::TextSelect),
-                "Text Select (Default)",
+                "Text Select (V)",
             );
             add_btn(
                 self,
@@ -1546,7 +1613,7 @@ impl UiRenderer {
                 state.tool == ToolMode::TextHighlight,
                 false,
                 UiAction::SetTool(ToolMode::TextHighlight),
-                "Text Highlight",
+                "Text Highlight (H)",
             );
             add_btn(
                 self,
@@ -1555,7 +1622,7 @@ impl UiRenderer {
                 state.tool == ToolMode::FreehandHighlight,
                 false,
                 UiAction::SetTool(ToolMode::FreehandHighlight),
-                "Freehand Highlight",
+                "Freehand Highlight (Shift+H)",
             );
             add_btn(
                 self,
@@ -1564,7 +1631,7 @@ impl UiRenderer {
                 state.tool == ToolMode::Pen,
                 false,
                 UiAction::SetTool(ToolMode::Pen),
-                "Pen Draw",
+                "Pen Draw (P)",
             );
             add_btn(
                 self,
@@ -1573,7 +1640,7 @@ impl UiRenderer {
                 state.tool == ToolMode::Eraser,
                 false,
                 UiAction::SetTool(ToolMode::Eraser),
-                "Eraser",
+                "Eraser (E)",
             );
 
             draw_sep(&mut y);
@@ -1598,10 +1665,10 @@ impl UiRenderer {
                 "Zoom Out (Ctrl+-)",
             );
             let fit_tip = match fit_mode {
-                FitMode::FitWidth => "Fit Width (click for Fit Page)",
-                FitMode::FitPage => "Fit Page (click for Fit Screen)",
-                FitMode::FitScreen => "Fit Screen (click for Fit Width)",
-                FitMode::Custom => "Fit to Width / Page / Screen",
+                FitMode::FitWidth => "Fit Width · Cycle Fit (F)",
+                FitMode::FitPage => "Fit Page · Cycle Fit (F)",
+                FitMode::FitScreen => "Fit Screen · Cycle Fit (F)",
+                FitMode::Custom => "Cycle Fit Mode (F)",
             };
             add_btn(
                 self,
@@ -1613,17 +1680,20 @@ impl UiRenderer {
                 fit_tip,
             );
 
-            // Compact Page Jumper Pill (`cur / total`)
+            // Inline Page Jumper Textbox (`cur / total`) — type page number directly with no popup
             let jp_rect = mk_rect(base_x + 4.0, y, base_x + SIDEBAR_W - 4.0, y + jp_h);
             if jp_rect.bottom <= sb_rect.bottom + 1.0 {
                 let jp_hov = rect_contains(jp_rect, state.cursor_x, state.cursor_y);
+                let jp_focused = state.page_jump_focused;
                 let jp_rr = D2D1_ROUNDED_RECT {
                     rect: jp_rect,
                     radiusX: 7.0,
                     radiusY: 7.0,
                 };
                 brush.SetColor(
-                    &(if jp_hov {
+                    &(if jp_focused {
+                        palette.canvas_bg
+                    } else if jp_hov {
                         palette.surface_hover
                     } else {
                         palette.surface_elevated
@@ -1631,25 +1701,83 @@ impl UiRenderer {
                     .to_d2d(),
                 );
                 rt.FillRoundedRectangle(&jp_rr, brush);
+                if jp_focused {
+                    brush.SetColor(&palette.accent.to_d2d());
+                    rt.DrawRoundedRectangle(&jp_rr, brush, 1.5, None);
+                }
+
                 let half_jp = jp_h * 0.5;
-                self.draw_str(
-                    rt,
-                    brush,
-                    &format!("{}", cur_page),
-                    &self.fmt_small_center,
-                    mk_rect(jp_rect.left, jp_rect.top + 1.0, jp_rect.right, jp_rect.top + half_jp),
-                    palette.text_primary,
+                let top_line = mk_rect(
+                    jp_rect.left + 1.0,
+                    jp_rect.top + 1.0,
+                    jp_rect.right - 1.0,
+                    jp_rect.top + half_jp + 1.0,
                 );
+                if jp_focused {
+                    if state.page_jump_replace_on_type && !state.page_jump_buf.is_empty() {
+                        let sel_bg = D2D1_ROUNDED_RECT {
+                            rect: mk_rect(
+                                top_line.left + 3.0,
+                                top_line.top + 1.0,
+                                top_line.right - 3.0,
+                                top_line.bottom - 1.0,
+                            ),
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        };
+                        brush.SetColor(&palette.accent_soft.to_d2d());
+                        rt.FillRoundedRectangle(&sel_bg, brush);
+                        self.draw_str(
+                            rt,
+                            brush,
+                            &state.page_jump_buf,
+                            &self.fmt_small_center,
+                            top_line,
+                            palette.text_primary,
+                        );
+                    } else {
+                        let edit_str = format!("{}|", state.page_jump_buf);
+                        self.draw_str(
+                            rt,
+                            brush,
+                            &edit_str,
+                            &self.fmt_small_center,
+                            top_line,
+                            palette.text_primary,
+                        );
+                    }
+                } else {
+                    self.draw_str(
+                        rt,
+                        brush,
+                        &format!("{}", cur_page),
+                        &self.fmt_small_center,
+                        top_line,
+                        palette.text_primary,
+                    );
+                }
                 self.draw_str(
                     rt,
                     brush,
                     &format!("/{}", total_pages),
                     &self.fmt_small_center,
-                    mk_rect(jp_rect.left, jp_rect.top + half_jp - 1.0, jp_rect.right, jp_rect.bottom - 1.0),
+                    mk_rect(
+                        jp_rect.left,
+                        jp_rect.top + half_jp - 1.0,
+                        jp_rect.right,
+                        jp_rect.bottom - 1.0,
+                    ),
                     palette.text_muted,
                 );
                 if jp_hov {
-                    self.layout.hovered_tooltip = Some((jp_rect, "Jump to Page (Ctrl+G)"));
+                    self.layout.hovered_tooltip = Some((
+                        jp_rect,
+                        if jp_focused {
+                            "Type Page · Enter to Jump (Esc Cancel)"
+                        } else {
+                            "Go to Page (Ctrl+G)"
+                        },
+                    ));
                 }
                 self.layout.hit_regions.push(HitRegion {
                     rect: jp_rect,
@@ -1667,9 +1795,9 @@ impl UiRenderer {
                 false,
                 UiAction::ToggleViewMode,
                 if is_two_page {
-                    "Switch to 1-Page View"
+                    "Single-Page View (D)"
                 } else {
-                    "Switch to 2-Page View"
+                    "Two-Page View (D)"
                 },
             );
             add_btn(
@@ -1697,7 +1825,7 @@ impl UiRenderer {
                 false,
                 false,
                 UiAction::OpenPrintModal,
-                "Print / Save Page Range (Ctrl+P)",
+                "Print / Save Pages (Ctrl+P)",
             );
             add_btn(
                 self,
@@ -1706,7 +1834,7 @@ impl UiRenderer {
                 is_dirty,
                 is_dirty,
                 UiAction::SaveFile,
-                "Save Annotations to PDF (Ctrl+S)",
+                "Save Annotations (Ctrl+S)",
             );
             add_btn(
                 self,
@@ -1729,7 +1857,7 @@ impl UiRenderer {
             state.modal == ActiveModal::Settings,
             false,
             UiAction::OpenSettings,
-            "Settings",
+            "Settings (Ctrl+,)",
         );
 
         rt.PopAxisAlignedClip();
@@ -1757,6 +1885,7 @@ impl UiRenderer {
             };
             let sw_y = top_y + pad_y + 3.0 * (btn_h + gap) + sep_h + (btn_h + gap);
             let sw_rect = mk_rect(sw_x, sw_y, sw_x + sw_w, sw_y + sw_h);
+            self.layout.swatch_pill_rect = sw_rect;
             let sw_rr = D2D1_ROUNDED_RECT {
                 rect: sw_rect,
                 radiusX: 11.0,
@@ -1775,7 +1904,7 @@ impl UiRenderer {
                     brush.SetColor(&palette.text_primary.to_d2d());
                     rt.DrawEllipse(
                         &D2D1_ELLIPSE {
-                            point: Vector2::new(cx, cy ),
+                            point: Vector2::new(cx, cy),
                             radiusX: 10.5,
                             radiusY: 10.5,
                         },
@@ -1787,7 +1916,7 @@ impl UiRenderer {
                 brush.SetColor(&Color::from_hex(hex).to_d2d());
                 rt.FillEllipse(
                     &D2D1_ELLIPSE {
-                        point: Vector2::new(cx, cy ),
+                        point: Vector2::new(cx, cy),
                         radiusX: 7.5,
                         radiusY: 7.5,
                     },
@@ -1820,11 +1949,7 @@ impl UiRenderer {
         top_offset: f32,
     ) {
         let side = state.settings().sidebar_side;
-        let sb_offset = if state.sidebar_expanded {
-            14.0 + SIDEBAR_W + 10.0
-        } else {
-            14.0
-        };
+        let sb_offset = 14.0 + (SIDEBAR_W + 10.0) * state.sidebar_anim;
         let drawer_w = THUMB_DRAWER_W * state.thumbs_anim;
         let drawer_x = match side {
             SidebarSide::Left => sb_offset,
@@ -2382,7 +2507,6 @@ impl UiRenderer {
         match state.modal {
             ActiveModal::Settings => self.draw_settings_modal(rt, brush, state, palette, win_w, win_h),
             ActiveModal::PrintExtract => self.draw_print_modal(rt, brush, state, palette, win_w, win_h),
-            ActiveModal::PageJump => self.draw_page_jump_modal(rt, brush, state, palette, win_w, win_h),
             ActiveModal::None => {}
         }
     }
@@ -2737,89 +2861,6 @@ impl UiRenderer {
         );
     }
 
-    unsafe fn draw_page_jump_modal(
-        &mut self,
-        rt: &ID2D1HwndRenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        state: &AppState,
-        palette: &ThemePalette,
-        win_w: f32,
-        win_h: f32,
-    ) {
-        let mw = 310.0;
-        let mh = 158.0;
-        let mx = (win_w - mw) * 0.5;
-        let my = (win_h - mh) * 0.5;
-        let mr = mk_rect(mx, my, mx + mw, my + mh);
-        self.layout.modal_rect = mr;
-
-        let rr = D2D1_ROUNDED_RECT {
-            rect: mr,
-            radiusX: 15.0,
-            radiusY: 15.0,
-        };
-        brush.SetColor(&palette.surface_elevated.to_d2d());
-        rt.FillRoundedRectangle(&rr, brush);
-        brush.SetColor(&palette.border.to_d2d());
-        rt.DrawRoundedRectangle(&rr, brush, 1.2, None);
-
-        let total = state.current_doc().map(|d| d.page_count()).unwrap_or(0);
-        self.draw_str(
-            rt,
-            brush,
-            &format!("Jump to Page (1 – {})", total),
-            &self.fmt_body,
-            mk_rect(mx + 20.0, my + 16.0, mx + mw - 20.0, my + 38.0),
-            palette.text_primary,
-        );
-
-        let inp = mk_rect(mx + 20.0, my + 48.0, mx + mw - 20.0, my + 86.0);
-        brush.SetColor(&palette.canvas_bg.to_d2d());
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: inp,
-                radiusX: 9.0,
-                radiusY: 9.0,
-            },
-            brush,
-        );
-        brush.SetColor(&palette.accent.to_d2d());
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: inp,
-                radiusX: 9.0,
-                radiusY: 9.0,
-            },
-            brush,
-            1.4,
-            None,
-        );
-        self.draw_str(
-            rt,
-            brush,
-            &format!("{}|", state.page_jump_buf),
-            &self.fmt_mono,
-            inp,
-            palette.text_primary,
-        );
-
-        let go_btn = mk_rect(mx + mw - 108.0, my + 104.0, mx + mw - 20.0, my + 138.0);
-        brush.SetColor(&palette.accent.to_d2d());
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: go_btn,
-                radiusX: 9.0,
-                radiusY: 9.0,
-            },
-            brush,
-        );
-        self.draw_str(rt, brush, "Go", &self.fmt_body_center, go_btn, Color::from_hex(0xF5F7FA));
-        self.layout.hit_regions.push(HitRegion {
-            rect: go_btn,
-            action: UiAction::ConfirmPageJump,
-        });
-    }
-
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_choice_pill(
         &mut self,
@@ -2885,7 +2926,7 @@ impl UiRenderer {
         text: &str,
         win_w: f32,
     ) {
-        let tw = (text.len() as f32 * 6.8 + 20.0).clamp(64.0, 220.0);
+        let tw = (text.len() as f32 * 6.8 + 20.0).clamp(64.0, 276.0);
         let th = 26.0;
         let cy = (anchor.top + anchor.bottom) * 0.5;
         let x = match state.settings().sidebar_side {
@@ -2977,6 +3018,16 @@ impl UiRenderer {
             SidebarIcon::CollapseRight => {
                 rt.DrawLine(pt(cx - 2.0, cy - 5.0), pt(cx + 3.0, cy), brush, 1.6, st);
                 rt.DrawLine(pt(cx + 3.0, cy), pt(cx - 2.0, cy + 5.0), brush, 1.6, st);
+                rt.DrawLine(pt(cx + 6.0, cy - 5.5), pt(cx + 6.0, cy + 5.5), brush, 1.5, st);
+            }
+            SidebarIcon::ExpandRight => {
+                rt.DrawLine(pt(cx - 2.0, cy - 5.0), pt(cx + 3.0, cy), brush, 1.6, st);
+                rt.DrawLine(pt(cx + 3.0, cy), pt(cx - 2.0, cy + 5.0), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 6.0, cy - 5.5), pt(cx - 6.0, cy + 5.5), brush, 1.5, st);
+            }
+            SidebarIcon::ExpandLeft => {
+                rt.DrawLine(pt(cx + 2.0, cy - 5.0), pt(cx - 3.0, cy), brush, 1.6, st);
+                rt.DrawLine(pt(cx - 3.0, cy), pt(cx + 2.0, cy + 5.0), brush, 1.6, st);
                 rt.DrawLine(pt(cx + 6.0, cy - 5.5), pt(cx + 6.0, cy + 5.5), brush, 1.5, st);
             }
             SidebarIcon::Open => {
@@ -3185,6 +3236,8 @@ impl UiRenderer {
 enum SidebarIcon {
     CollapseLeft,
     CollapseRight,
+    ExpandRight,
+    ExpandLeft,
     Open,
     Thumbnails,
     CursorText,
