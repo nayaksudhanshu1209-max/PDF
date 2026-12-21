@@ -51,7 +51,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetCursorPos, GetMessageW,
-    GetWindowLongPtrW, GetWindowRect, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
+    GetWindowLongPtrW, GetWindowRect, IsIconic, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MessageBoxW,
     PostQuitMessage, RegisterClassExW, SendMessageW, SetCursor, SetForegroundWindow, SetTimer,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DBLCLKS,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, GWLP_USERDATA, GWL_STYLE, HTBOTTOM,
@@ -2398,11 +2398,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     Some(end) => &slice[..end],
                     None => slice,
                 };
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
                 let path = PathBuf::from(std::ffi::OsString::from_wide(trimmed));
                 if path.exists() {
                     app.open_path(&path);
                 }
-                let _ = ShowWindow(hwnd, SW_RESTORE);
                 let _ = SetForegroundWindow(hwnd);
                 return LRESULT(1);
             }
@@ -2610,7 +2612,9 @@ fn forward_to_existing_instance(args: &[PathBuf]) -> bool {
                 Some(LPARAM(&cds as *const _ as isize)),
             );
         }
-        let _ = ShowWindow(existing, SW_RESTORE);
+        if IsIconic(existing).as_bool() {
+            let _ = ShowWindow(existing, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(existing);
         true
     }
